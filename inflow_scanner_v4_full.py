@@ -48,26 +48,52 @@ HEARTBEAT_HOURS = float(os.getenv("HEARTBEAT_HOURS", "6"))
 PORT = int(os.getenv("PORT", "10000"))
 
 # Вселенная: ликвидные + активные (ходят) USDT-перпетуалы
-MIN_VOLUME = float(os.getenv("MIN_VOLUME", "10000000"))   # 10 млн USDT суточный объём
-TOP_N = int(os.getenv("TOP_N", "80"))                     # максимум пар
-MIN_CHANGE_PCT = float(os.getenv("MIN_CHANGE_PCT", "1.5"))  # мин. |изменение| за 24ч, %
-MIN_ATR_PCT = float(os.getenv("MIN_ATR_PCT", "0.35"))     # мин. ATR(14)/close на M15, %
-UNIVERSE_REFRESH_HOURS = 6
+MIN_VOLUME = float(os.getenv("MIN_VOLUME", "10000000"))    # 10 млн USDT суточный объём
+TOP_N = int(os.getenv("TOP_N", "300"))                     # до 300 пар
+MIN_CHANGE_PCT = float(os.getenv("MIN_CHANGE_PCT", "1.5")) # мин. |Δ| за 24ч, % — монета «в игре»
+MIN_ATR_PCT = float(os.getenv("MIN_ATR_PCT", "0.35"))      # мин. ATR%/close на M15
+# Дневной контекст: не лонгуем сливы, не шортим сильный памп против дня
+LONG_MIN_DAY_PCT = float(os.getenv("LONG_MIN_DAY_PCT", "0.0"))   # лонг только если день ≥ 0%
+SHORT_MAX_DAY_PCT = float(os.getenv("SHORT_MAX_DAY_PCT", "0.0")) # шорт только если день ≤ 0%
+UNIVERSE_REFRESH_HOURS = 4
 
 MAX_PULLBACK_BARS = 8
 ATR_STOP_MULT = 0.15
 RR_TARGET = 2.0
-ACTIVE_HOURS = 18          # максимум жизни сигнала, если TP/SL не сработали
-PRICE_CHECK_SEC = 90       # как часто проверять цену активного сигнала
+ACTIVE_HOURS = 18
+PRICE_CHECK_SEC = 90
+PENDING_TTL_SEC = 45 * 60   # сигнал без «Открыть» живёт 45 мин
+
+# Радар стоп-ликвидности (кластеры свинг-уровней)
+LIQ_ENABLED = os.getenv("LIQ_ENABLED", "1").strip() == "1"
+LIQ_MIN_TOUCHES = int(os.getenv("LIQ_MIN_TOUCHES", "3"))       # мин. касаний в кластере
+LIQ_APPROACH_ATR = float(os.getenv("LIQ_APPROACH_ATR", "1.2")) # цена в пределах N×ATR от зоны
+LIQ_CLUSTER_ATR = float(os.getenv("LIQ_CLUSTER_ATR", "0.35"))  # ширина кластера в ATR
+LIQ_COOLDOWN_HOURS = float(os.getenv("LIQ_COOLDOWN_HOURS", "6"))  # пауза по монете+стороне
+LIQ_MAX_ALERTS_PER_SCAN = int(os.getenv("LIQ_MAX_ALERTS_PER_SCAN", "2"))
+
+# Order Book Imbalance (стакан)
+OBI_ENABLED = os.getenv("OBI_ENABLED", "1").strip() == "1"
+OBI_LEVELS = int(os.getenv("OBI_LEVELS", "15"))
+OBI_MIN_LONG = float(os.getenv("OBI_MIN_LONG", "0.12"))     # лонг: биды сильнее
+OBI_MAX_SHORT = float(os.getenv("OBI_MAX_SHORT", "-0.12"))  # шорт: аски сильнее
+OBI_SOFT = os.getenv("OBI_SOFT", "0").strip() == "1"        # 1 = только в карточку
+
+# symbol -> day change % (обновляется с вселенной)
+DAY_CHANGE: dict[str, float] = {}
+# (symbol, side) -> last alert time для радара ликвидности
+LIQ_SEEN: dict[tuple, float] = {}
 
 STATE = {
     "started": time.time(),
     "last_scan": None,
     "scans": 0,
     "signals_sent": 0,
+    "liq_alerts": 0,
     "last_error": "",
-    "active_signal": None,   # dict или None
-    "daily_pnl_r": 0.0,      # накопленный R за календарный день UTC
+    "active_signal": None,    # открытая пользователем сделка
+    "pending_signal": None,   # сигнал ждёт кнопки «Открыть»
+    "daily_pnl_r": 0.0,
     "daily_date": None,
     "closed_today": 0,
     "pairs": 0,
@@ -79,24 +105,57 @@ def log(*a):
     print(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"), *a, flush=True)
 
 
-def send_telegram(text: str) -> bool:
+def send_telegram(text: str, reply_markup: dict | None = None) -> dict | None:
+    """Отправляет сообщение. Возвращает result Telegram или None."""
     if not TG_TOKEN or not TG_CHAT:
         log("TG_TOKEN/TG_CHAT не заданы:\n" + text)
-        return False
+        return None
+    payload = {"chat_id": TG_CHAT, "text": text[:4000]}
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
     for attempt in range(3):
         try:
             r = requests.post(
                 f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                data={"chat_id": TG_CHAT, "text": text[:4000]},
+                json=payload,
                 timeout=15,
             )
             if r.status_code == 200:
-                return True
+                return r.json().get("result")
             log("Telegram:", r.status_code, r.text[:200])
         except Exception as e:
             log("Telegram ошибка:", e)
         time.sleep(2 * (attempt + 1))
-    return False
+    return None
+
+
+def answer_callback(callback_id: str, text: str = "") -> None:
+    if not TG_TOKEN:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/answerCallbackQuery",
+            json={"callback_query_id": callback_id, "text": text[:200], "show_alert": False},
+            timeout=10,
+        )
+    except Exception as e:
+        log("answerCallback:", e)
+
+
+def signal_keyboard(kind: str = "pending") -> dict:
+    """kind: pending → Открыть/Пропустить; active → Закрыть."""
+    if kind == "active":
+        return {
+            "inline_keyboard": [[
+                {"text": "🛑 Закрыть сделку", "callback_data": "trade_close"},
+            ]]
+        }
+    return {
+        "inline_keyboard": [[
+            {"text": "✅ Открыть сделку", "callback_data": "trade_open"},
+            {"text": "⏭ Пропустить", "callback_data": "trade_skip"},
+        ]]
+    }
 
 
 # ----------------------------- индикаторы -----------------------------
@@ -143,6 +202,216 @@ def fetch_last_price(ex, symbol: str) -> float | None:
         return None
 
 
+def _book_wall(levels: list, side: str, mult: float = 3.0) -> dict | None:
+    """Крупная стенка: объём уровня >> медианы по стороне."""
+    if len(levels) < 5:
+        return None
+    vols = [float(x[1]) for x in levels]
+    med = float(np.median(vols))
+    if med <= 0:
+        return None
+    best_i, best_v = -1, 0.0
+    for i, (px, vol) in enumerate(levels):
+        v = float(vol)
+        if v > best_v and v >= med * mult:
+            best_i, best_v = i, v
+    if best_i < 0:
+        return None
+    return {
+        "side": side,
+        "price": float(levels[best_i][0]),
+        "vol": best_v,
+        "vs_median": best_v / med,
+        "level_idx": best_i,
+    }
+
+
+def trade_flow_imbalance(ex, symbol: str, limit: int = 80) -> dict | None:
+    """
+    Поток сделок: доля агрессивных покупок/продаж (taker).
+    TFI = (buy_vol - sell_vol) / (buy_vol + sell_vol)
+    """
+    try:
+        trades = ex.fetch_trades(symbol, limit=limit)
+        if not trades:
+            return None
+        buy_v = sell_v = 0.0
+        for t in trades:
+            amt = float(t.get("amount") or 0)
+            side = (t.get("side") or "").lower()
+            # ccxt: side = taker side
+            if side == "buy":
+                buy_v += amt
+            elif side == "sell":
+                sell_v += amt
+        total = buy_v + sell_v
+        if total <= 0:
+            return None
+        return {
+            "tfi": (buy_v - sell_v) / total,
+            "buy_vol": buy_v,
+            "sell_vol": sell_v,
+            "n": len(trades),
+        }
+    except Exception as e:
+        log(f"Сделки {symbol}: {str(e)[:80]}")
+        return None
+
+
+def analyze_microstructure(ex, symbol: str, levels: int = OBI_LEVELS) -> dict | None:
+    """
+    Микроструктура рынка:
+      • OBI — перекос стакана
+      • spread — ширина спреда
+      • microprice — цена с весом объёмов best bid/ask
+      • walls — крупные стенки в стакане
+      • TFI — перекос потока сделок (taker)
+      • score −1..+1 — сводный микро-bias
+    """
+    try:
+        ob = ex.fetch_order_book(symbol, limit=max(levels, 10))
+        bids = ob.get("bids") or []
+        asks = ob.get("asks") or []
+        if not bids or not asks:
+            return None
+
+        bid_vol = sum(float(x[1]) for x in bids[:levels])
+        ask_vol = sum(float(x[1]) for x in asks[:levels])
+        total = bid_vol + ask_vol
+        if total <= 0:
+            return None
+
+        obi = (bid_vol - ask_vol) / total
+        best_bid = float(bids[0][0])
+        best_ask = float(asks[0][0])
+        bb_vol = float(bids[0][1])
+        ba_vol = float(asks[0][1])
+        mid = (best_bid + best_ask) / 2
+        spread_bps = (best_ask - best_bid) / mid * 10000 if mid > 0 else 0.0
+        # microprice: ближе к стороне с меньшим объёмом (давление)
+        micro = (best_ask * bb_vol + best_bid * ba_vol) / (bb_vol + ba_vol) if (bb_vol + ba_vol) > 0 else mid
+        micro_bias = (micro - mid) / mid * 10000 if mid > 0 else 0.0  # bps к mid
+
+        wall_bid = _book_wall(bids[:levels], "bid")
+        wall_ask = _book_wall(asks[:levels], "ask")
+
+        flow = trade_flow_imbalance(ex, symbol)
+        tfi = flow["tfi"] if flow else None
+
+        # Сводный score: 60% OBI + 40% TFI (если есть)
+        if tfi is not None:
+            score = 0.6 * obi + 0.4 * tfi
+        else:
+            score = obi
+
+        return {
+            "obi": obi,
+            "tfi": tfi,
+            "score": score,
+            "bid_vol": bid_vol,
+            "ask_vol": ask_vol,
+            "best_bid": best_bid,
+            "best_ask": best_ask,
+            "spread_bps": spread_bps,
+            "microprice": micro,
+            "micro_bias_bps": micro_bias,
+            "wall_bid": wall_bid,
+            "wall_ask": wall_ask,
+            "levels": levels,
+            "flow_n": flow["n"] if flow else 0,
+        }
+    except Exception as e:
+        log(f"Микроструктура {symbol}: {str(e)[:100]}")
+        return None
+
+
+def order_book_imbalance(ex, symbol: str, levels: int = OBI_LEVELS) -> dict | None:
+    """Обратная совместимость: обёртка над analyze_microstructure."""
+    return analyze_microstructure(ex, symbol, levels)
+
+
+def obi_allows(side_dir: int, obi: float | None) -> bool:
+    """Фильтр направления по перекосу стакана. None = данных нет → не режем."""
+    if not OBI_ENABLED or OBI_SOFT or obi is None:
+        return True
+    if side_dir == 1:
+        return obi >= OBI_MIN_LONG
+    if side_dir == -1:
+        return obi <= OBI_MAX_SHORT
+    return True
+
+
+def micro_allows(side_dir: int, ms: dict | None) -> bool:
+    """Фильтр по сводному micro-score (OBI+TFI)."""
+    if not OBI_ENABLED or OBI_SOFT or not ms:
+        return True
+    score = ms.get("score")
+    if score is None:
+        return True
+    if side_dir == 1:
+        return score >= OBI_MIN_LONG * 0.85
+    if side_dir == -1:
+        return score <= OBI_MAX_SHORT * 0.85
+    return True
+
+
+def obi_label(obi: float | None) -> str:
+    if obi is None:
+        return "стакан: н/д"
+    if obi >= 0.25:
+        return f"стакан: сильные биды ({obi:+.2f})"
+    if obi >= 0.12:
+        return f"стакан: биды чуть сильнее ({obi:+.2f})"
+    if obi <= -0.25:
+        return f"стакан: сильные аски ({obi:+.2f})"
+    if obi <= -0.12:
+        return f"стакан: аски чуть сильнее ({obi:+.2f})"
+    return f"стакан: баланс ({obi:+.2f})"
+
+
+def fmt_microstructure(ms: dict | None) -> str:
+    """Короткий блок микроструктуры для карточки."""
+    if not ms:
+        return "Микроструктура: н/д"
+    lines = []
+    lines.append(obi_label(ms.get("obi")))
+    tfi = ms.get("tfi")
+    if tfi is not None:
+        if tfi >= 0.15:
+            lines.append(f"поток: агрессивные покупки ({tfi:+.2f})")
+        elif tfi <= -0.15:
+            lines.append(f"поток: агрессивные продажи ({tfi:+.2f})")
+        else:
+            lines.append(f"поток: смешанный ({tfi:+.2f})")
+    sp = ms.get("spread_bps")
+    if sp is not None:
+        lines.append(f"спред {sp:.1f} bps")
+    mb = ms.get("micro_bias_bps")
+    if mb is not None and abs(mb) >= 0.5:
+        direction = "вверх" if mb > 0 else "вниз"
+        lines.append(f"microprice тянет {direction} ({mb:+.1f} bps)")
+    wb, wa = ms.get("wall_bid"), ms.get("wall_ask")
+    if wb:
+        lines.append(f"стена бидов ×{wb['vs_median']:.1f} около {wb['price']:.6g}")
+    if wa:
+        lines.append(f"стена асков ×{wa['vs_median']:.1f} около {wa['price']:.6g}")
+    sc = ms.get("score")
+    if sc is not None:
+        lines.append(f"micro-score {sc:+.2f}")
+    return " | ".join(lines)
+
+
+def _ticker_day_change(t: dict) -> float:
+    ch = t.get("percentage")
+    if ch is not None:
+        return float(ch)
+    last = t.get("last") or t.get("close")
+    open_ = t.get("open")
+    if last and open_ and open_ > 0:
+        return (float(last) - float(open_)) / float(open_) * 100
+    return 0.0
+
+
 def get_universe(
     ex,
     min_volume: float = MIN_VOLUME,
@@ -150,15 +419,16 @@ def get_universe(
     min_change_pct: float = MIN_CHANGE_PCT,
 ) -> list[str]:
     """
-    USDT-перпетуалы которые:
-      • активны
+    Активные USDT-перпетуалы:
       • quoteVolume >= min_volume
-      • |изменение цены за 24ч| >= min_change_pct  (монета «ходит»)
-    Сортировка по объёму.
+      • |Δ24ч| >= min_change_pct  (монета в игре, не стоит)
+    Заполняет DAY_CHANGE[symbol] = изменение за 24ч в %.
     """
+    global DAY_CHANGE
     ex.load_markets()
     tickers = ex.fetch_tickers()
     rows = []
+    day_map: dict[str, float] = {}
     for sym, t in tickers.items():
         m = ex.markets.get(sym)
         if not m or not m.get("swap") or m.get("quote") != "USDT" or not m.get("active", True):
@@ -166,23 +436,31 @@ def get_universe(
         vol = t.get("quoteVolume") or 0
         if vol < min_volume:
             continue
-
-        # 24h change: ccxt обычно даёт percentage в %
-        ch = t.get("percentage")
-        if ch is None:
-            last = t.get("last") or t.get("close")
-            open_ = t.get("open")
-            if last and open_ and open_ > 0:
-                ch = (last - open_) / open_ * 100
-            else:
-                ch = 0
-        if abs(float(ch or 0)) < min_change_pct:
-            continue  # почти не двигалась за сутки — пропускаем
-
-        rows.append((sym, vol))
+        ch = _ticker_day_change(t)
+        if abs(ch) < min_change_pct:
+            continue
+        day_map[sym] = ch
+        rows.append((sym, vol, ch))
 
     rows.sort(key=lambda x: x[1], reverse=True)
-    return [s for s, _ in rows[:top_n]]
+    selected = rows[:top_n]
+    DAY_CHANGE = {s: ch for s, _, ch in selected}
+    return [s for s, _, _ in selected]
+
+
+def day_bias_ok(side_dir: int, day_pct: float | None) -> bool:
+    """
+    Лонг — только если монета сегодня не в сливе (день >= LONG_MIN_DAY_PCT).
+    Шорт — только если монета сегодня не в сильном пампе (день <= SHORT_MAX_DAY_PCT).
+    Локальный сетап на M15 не перебивает дневной контекст.
+    """
+    if day_pct is None:
+        return False
+    if side_dir == 1:
+        return day_pct >= LONG_MIN_DAY_PCT
+    if side_dir == -1:
+        return day_pct <= SHORT_MAX_DAY_PCT
+    return False
 
 
 # ----------------------------- логика стратегии -----------------------------
@@ -323,6 +601,27 @@ def is_signal_active() -> bool:
     return STATE["active_signal"] is not None
 
 
+def is_pending() -> bool:
+    p = STATE.get("pending_signal")
+    if not p:
+        return False
+    if time.time() - p.get("sent_at", 0) > PENDING_TTL_SEC:
+        STATE["pending_signal"] = None
+        return False
+    return True
+
+
+def clear_pending():
+    STATE["pending_signal"] = None
+
+
+def mark_signal_pending(sig: dict):
+    STATE["pending_signal"] = {
+        **sig,
+        "sent_at": time.time(),
+    }
+
+
 def mark_signal_active(sig: dict):
     STATE["active_signal"] = {
         "symbol": sig["symbol"],
@@ -332,13 +631,15 @@ def mark_signal_active(sig: dict):
         "stop": sig["stop"],
         "tp": sig["tp"],
         "risk": sig["risk"],
+        "day_pct": sig.get("day_pct"),
         "sent_at": time.time(),
         "ts": sig["ts"],
-        "last_alert": None,       # тип последнего предупреждения
-        "last_alert_at": 0.0,     # время последнего предупреждения
-        "max_favorable_r": 0.0,   # максимальный благоприятный R
-        "status": "open",         # open | danger | hold
+        "last_alert": None,
+        "last_alert_at": 0.0,
+        "max_favorable_r": 0.0,
+        "status": "open",
     }
+    STATE["pending_signal"] = None
 
 
 def _fmt_price(x: float) -> str:
@@ -583,8 +884,16 @@ def fmt_signal(sig: dict) -> str:
     risk_dist = abs(entry - stop)
     stop_pct = risk_dist / entry * 100
     tp_pct = abs(tp - entry) / entry * 100
+    day_pct = sig.get("day_pct")
+    if day_pct is None:
+        day_txt = "н/д"
+    else:
+        day_emoji = "📈" if day_pct >= 0 else "📉"
+        day_txt = f"{day_emoji} {day_pct:+.2f}% за 24ч"
 
-    # Визуальная схема движения
+    micro_txt = fmt_microstructure(sig.get("micro"))
+    obi_txt = micro_txt  # для совместимости с блоком логики
+
     if is_long:
         scheme = (
             "   TP 2R ──────── ●\n"
@@ -598,6 +907,7 @@ def fmt_signal(sig: dict) -> str:
         trend_txt = "H1: цена выше EMA200, EMA50 растёт"
         pull_txt = f"M15: откат к EMA20 ({sig['bars']} свеч.)"
         conf_txt = "M15: закрытие выше EMA20 и выше high пред."
+        day_rule = "День в плюсе / не слив — лонг разрешён"
     else:
         scheme = (
             "   Стоп  ──────── ●\n"
@@ -611,8 +921,8 @@ def fmt_signal(sig: dict) -> str:
         trend_txt = "H1: цена ниже EMA200, EMA50 падает"
         pull_txt = f"M15: откат к EMA20 ({sig['bars']} свеч.)"
         conf_txt = "M15: закрытие ниже EMA20 и ниже low пред."
+        day_rule = "День в минусе / не памп — шорт разрешён"
 
-    # Красивое форматирование цен
     def p(x):
         if x >= 1000:
             return f"{x:,.2f}".replace(",", " ")
@@ -624,11 +934,16 @@ def fmt_signal(sig: dict) -> str:
         f"{side_emoji}  {base}USDT   ·   {side_ru}\n"
         f"{'━' * 28}\n"
         f"Тренд H1 → Откат → Подтверждение\n"
+        f"День: {day_txt}\n"
+        f"\n"
+        f"🔬 Микроструктура\n"
+        f"{micro_txt}\n"
         f"\n"
         f"📐  Логика входа\n"
         f"• {trend_txt}\n"
         f"• {pull_txt}\n"
         f"• {conf_txt}\n"
+        f"• {day_rule}\n"
         f"\n"
         f"📊  Схема\n"
         f"{scheme}\n"
@@ -643,9 +958,199 @@ def fmt_signal(sig: dict) -> str:
         f"Объём (без плеча): {qty:.5g} {base}\n"
         f"Расст. до стопа: {p(risk_dist)}  ({stop_pct:.2f}%)\n"
         f"\n"
+        f"Нажми «Открыть» — бот начнёт сопровождение.\n"
+        f"«Пропустить» — сигнал сбросится, поиск продолжится.\n"
+        f"\n"
         f"⚠️ Идея для проверки. Ставьте стоп.\n"
         f"Не финансовый совет."
     )
+
+
+# ----------------------------- радар стоп-ликвидности -----------------------------
+def _swing_points(df: pd.DataFrame, left: int = 3, right: int = 3):
+    """Локальные максимумы и минимумы (индекс, цена, 'high'|'low')."""
+    highs, lows = [], []
+    h = df["high"].values
+    l = df["low"].values
+    n = len(df)
+    for i in range(left, n - right):
+        window_h = h[i - left : i + right + 1]
+        window_l = l[i - left : i + right + 1]
+        if h[i] >= window_h.max() and h[i] == window_h.max():
+            highs.append((i, float(h[i])))
+        if l[i] <= window_l.min() and l[i] == window_l.min():
+            lows.append((i, float(l[i])))
+    return highs, lows
+
+
+def _cluster_levels(points: list, atr_val: float, width_mult: float) -> list[dict]:
+    """Группирует близкие уровни в кластеры. points: list of (idx, price)."""
+    if not points or atr_val <= 0:
+        return []
+    width = atr_val * width_mult
+    sorted_pts = sorted(points, key=lambda x: x[1])
+    clusters = []
+    cur = [sorted_pts[0]]
+    for p in sorted_pts[1:]:
+        if p[1] - cur[0][1] <= width:
+            cur.append(p)
+        else:
+            prices = [x[1] for x in cur]
+            clusters.append({
+                "level": float(np.mean(prices)),
+                "touches": len(cur),
+                "lo": min(prices),
+                "hi": max(prices),
+            })
+            cur = [p]
+    prices = [x[1] for x in cur]
+    clusters.append({
+        "level": float(np.mean(prices)),
+        "touches": len(cur),
+        "lo": min(prices),
+        "hi": max(prices),
+    })
+    return clusters
+
+
+def find_liquidity_approach(df: pd.DataFrame) -> list[dict]:
+    """
+    Ищет зоны, где много свинг-хай/лоу (прокси стоп-скоплений)
+    и цена подходит к зоне снизу (к сопротивлениям) или сверху (к поддержкам).
+    Биржа не отдаёт реальные стоп-ордера — используем кластеры структуры.
+    """
+    if len(df) < 40:
+        return []
+    r = df.iloc[-1]
+    atr_val = float(r.atr)
+    price = float(r.close)
+    if atr_val <= 0 or price <= 0:
+        return []
+
+    highs, lows = _swing_points(df, left=3, right=3)
+    # недавние точки важнее — берём хвост истории
+    highs = [(i, p) for i, p in highs if i >= len(df) - 80]
+    lows = [(i, p) for i, p in lows if i >= len(df) - 80]
+
+    res_clusters = _cluster_levels(highs, atr_val, LIQ_CLUSTER_ATR)
+    sup_clusters = _cluster_levels(lows, atr_val, LIQ_CLUSTER_ATR)
+
+    out = []
+    approach = atr_val * LIQ_APPROACH_ATR
+
+    for c in res_clusters:
+        if c["touches"] < LIQ_MIN_TOUCHES:
+            continue
+        # сопротивление выше цены, цена подходит снизу
+        dist = c["lo"] - price
+        if 0 < dist <= approach:
+            out.append({
+                "kind": "resistance",  # стопы лонгистов / шорт-ликвидации выше
+                "side_hint": "SHORT_LIQ",  # зона над ценой — часто стопы лонгов
+                "level": c["level"],
+                "touches": c["touches"],
+                "dist": dist,
+                "dist_atr": dist / atr_val,
+                "zone_lo": c["lo"],
+                "zone_hi": c["hi"],
+                "price": price,
+                "atr": atr_val,
+            })
+
+    for c in sup_clusters:
+        if c["touches"] < LIQ_MIN_TOUCHES:
+            continue
+        # поддержка ниже цены, цена подходит сверху
+        dist = price - c["hi"]
+        if 0 < dist <= approach:
+            out.append({
+                "kind": "support",
+                "side_hint": "LONG_LIQ",  # зона под ценой — часто стопы шортов
+                "level": c["level"],
+                "touches": c["touches"],
+                "dist": dist,
+                "dist_atr": dist / atr_val,
+                "zone_lo": c["lo"],
+                "zone_hi": c["hi"],
+                "price": price,
+                "atr": atr_val,
+            })
+
+    out.sort(key=lambda x: (-x["touches"], x["dist_atr"]))
+    return out
+
+
+def fmt_liquidity_alert(symbol: str, z: dict, day_pct: float | None) -> str:
+    base = symbol.split("/")[0]
+    if z["kind"] == "resistance":
+        title = "🔴 ЗОНА СТОПОВ СВЕРХУ"
+        meaning = (
+            "Кластер максимумов — здесь часто стоят стопы лонгов.\n"
+            "При подходе возможен вынос ликвидности вверх или отбой вниз."
+        )
+        arrow = "цена ↓ подходит к зоне стопов ↑"
+    else:
+        title = "🟢 ЗОНА СТОПОВ СНИЗУ"
+        meaning = (
+            "Кластер минимумов — здесь часто стоят стопы шортов.\n"
+            "При подходе возможен вынос ликвидности вниз или отбой вверх."
+        )
+        arrow = "цена ↑ подходит к зоне стопов ↓"
+
+    day_s = f"{day_pct:+.2f}%" if day_pct is not None else "н/д"
+
+    def p(x):
+        if x >= 1000:
+            return f"{x:,.2f}".replace(",", " ")
+        if x >= 1:
+            return f"{x:.4f}".rstrip("0").rstrip(".")
+        return f"{x:.6g}"
+
+    return (
+        f"🧲  {title}\n"
+        f"{'━' * 28}\n"
+        f"{base}USDT\n"
+        f"День: {day_s}\n"
+        f"\n"
+        f"{arrow}\n"
+        f"\n"
+        f"📍 Зона:  {p(z['zone_lo'])} — {p(z['zone_hi'])}\n"
+        f"Центр:    {p(z['level'])}\n"
+        f"Касаний:  {z['touches']} (свинг-уровни H1)\n"
+        f"Цена:     {p(z['price'])}\n"
+        f"До зоны:  {p(z['dist'])}  ({z['dist_atr']:.2f} ATR)\n"
+        f"\n"
+        f"{meaning}\n"
+        f"\n"
+        f"⚠️ Это не сигнал входа. Наблюдение за ликвидностью.\n"
+        f"Реальные стоп-ордера биржа не публикует — оценка по структуре."
+    )
+
+
+def scan_liquidity(ex, symbols: list[str]) -> list[tuple]:
+    """Возвращает список (symbol, zone_dict) для алертов."""
+    if not LIQ_ENABLED:
+        return []
+    now = time.time()
+    alerts = []
+    for symbol in symbols:
+        try:
+            df_h1 = fetch_df(ex, symbol, "1h", limit=120)
+        except Exception:
+            continue
+        zones = find_liquidity_approach(df_h1)
+        if not zones:
+            continue
+        z = zones[0]  # самый плотный и близкий
+        key = (symbol, z["kind"])
+        last = LIQ_SEEN.get(key, 0)
+        if now - last < LIQ_COOLDOWN_HOURS * 3600:
+            continue
+        alerts.append((symbol, z))
+
+    # сортируем: больше касаний, ближе к цене
+    alerts.sort(key=lambda x: (-x[1]["touches"], x[1]["dist_atr"]))
+    return alerts[:LIQ_MAX_ALERTS_PER_SCAN]
 
 
 # ----------------------------- сканирование -----------------------------
@@ -656,12 +1161,18 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         log("Дневной лимит убытка достигнут — сигналы не ищем")
         return []
 
+    # Новые сигналы только если нет открытой сделки и нет ожидающего решения
     if is_signal_active():
-        log("Уже есть активный сигнал — новые не ищем")
+        log("Есть открытая сделка — новые сигналы не ищем")
+        return []
+    if is_pending():
+        log("Есть сигнал на подтверждении — ждём кнопку")
         return []
 
     found = []
     errors = 0
+    skipped_day = 0
+    skipped_obi = 0
     for symbol in symbols:
         try:
             df_h1 = fetch_df(ex, symbol, "1h", limit=100)
@@ -675,27 +1186,49 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         if trend == 0:
             continue
 
+        day_pct = DAY_CHANGE.get(symbol)
+        if not day_bias_ok(trend, day_pct):
+            skipped_day += 1
+            continue  # слив → не лонг; памп → не шорт
+
         sig = find_pullback_signal(df_m15, trend)
         if sig is None:
             continue
 
+        # Микроструктура (стакан + поток сделок) — только кандидаты
+        ms = None
+        if OBI_ENABLED:
+            ms = analyze_microstructure(ex, symbol)
+            if not micro_allows(trend, ms):
+                skipped_obi += 1
+                continue
+
         sig["symbol"] = symbol
         sig["trend"] = trend
+        sig["day_pct"] = day_pct
+        sig["obi"] = ms["obi"] if ms else None
+        sig["obi_spread_bps"] = ms["spread_bps"] if ms else None
+        sig["tfi"] = ms["tfi"] if ms else None
+        sig["micro_score"] = ms["score"] if ms else None
+        sig["micro"] = ms
         found.append(sig)
 
     if errors and errors > len(symbols) * 0.4:
         log(f"Много ошибок данных: {errors}/{len(symbols)}")
+    if skipped_day:
+        log(f"Отсеяно по дневному контексту: {skipped_day}")
+    if skipped_obi:
+        log(f"Отсеяно по Order Book Imbalance: {skipped_obi}")
 
     if found:
-        # Сортируем: сначала более «тяжёлые» монеты (BTC/ETH), потом остальные по алфавиту
         def rank(s):
-            if "BTC" in s["symbol"]:
-                return (0, s["symbol"])
-            if "ETH" in s["symbol"]:
-                return (1, s["symbol"])
-            return (2, s["symbol"])
+            # приоритет: BTC/ETH, затем более сильный день в сторону сигнала
+            base = 0 if "BTC" in s["symbol"] else (1 if "ETH" in s["symbol"] else 2)
+            day = s.get("day_pct") or 0
+            align = day * s["dir"]  # чем больше в сторону сделки — тем лучше
+            return (base, -align)
         found.sort(key=rank)
-        return [found[0]]   # всё равно берём только одну идею
+        return [found[0]]
     return []
 
 
@@ -717,17 +1250,19 @@ def scanner_loop():
 
     send_telegram(
         f"✅ inflow_scanner_v4_full запущен\n"
-        f"Вселенная: объём ≥ {MIN_VOLUME/1e6:.0f}M | |Δ24ч| ≥ {MIN_CHANGE_PCT}% | ATR ≥ {MIN_ATR_PCT}%\n"
-        f"До {TOP_N} активных пар\n"
-        f"Вход: H1 тренд → откат EMA20 M15 → подтверждение\n"
-        f"Риск: {RISK_PCT}% | Цель: {RR_TARGET}R | Стоп: {ATR_STOP_MULT}×ATR\n"
-        f"Лимит: 1 идея | Дневной стоп: −{DAILY_LOSS_LIMIT_PCT}% "
-        f"({DAILY_LOSS_LIMIT_PCT / RISK_PCT:.0f}R)\n"
+        f"Скан: до {TOP_N} пар | объём ≥ {MIN_VOLUME/1e6:.0f}M\n"
+        f"В игре: |Δ24ч| ≥ {MIN_CHANGE_PCT}% | ATR ≥ {MIN_ATR_PCT}%\n"
+        f"День: лонг только если ≥ {LONG_MIN_DAY_PCT:+g}% | "
+        f"шорт только если ≤ {SHORT_MAX_DAY_PCT:+g}%\n"
+        f"Вход: H1 → откат EMA20 M15 → подтверждение\n"
+        f"Риск {RISK_PCT}% | 2R | 1 сделка\n"
         f"\n"
-        f"Сопровождение:\n"
-        f"• TP/SL · разворот H1 · слом M15\n"
+        f"Кнопки: Открыть / Пропустить / Закрыть\n"
+        f"Радар стопов: {'ВКЛ' if LIQ_ENABLED else 'выкл'} | "
+        f"OBI стакан: {'ВКЛ' if OBI_ENABLED else 'выкл'}"
+        f"{' (soft)' if OBI_SOFT else ''}\n"
         f"\n"
-        f"Команды: /status /reset /help"
+        f"/status /reset /help"
     )
 
     while True:
@@ -750,7 +1285,11 @@ def scanner_loop():
                         time.sleep(60)
                         continue
 
-            # --- проверка активного сигнала по цене ---
+            # протухший pending без нажатия
+            if STATE.get("pending_signal") and not is_pending():
+                log("Pending-сигнал истёк без решения")
+
+            # --- проверка только открытой пользователем сделки ---
             if is_signal_active() and now - last_price_check >= PRICE_CHECK_SEC:
                 check_active_signal(ex)
                 last_price_check = now
@@ -767,19 +1306,39 @@ def scanner_loop():
                     continue
                 seen_ts.add(key)
 
-                if send_telegram(fmt_signal(s)):
+                res = send_telegram(fmt_signal(s), reply_markup=signal_keyboard("pending"))
+                if res:
                     STATE["signals_sent"] += 1
-                    mark_signal_active(s)
-                    log(f"Сигнал отправлен: {s['symbol']} {s['side']}")
+                    mark_signal_pending(s)
+                    log(f"Сигнал отправлен (ждёт кнопку): {s['symbol']} {s['side']}")
+
+            # --- радар стоп-ликвидности (кластеры структуры) ---
+            if LIQ_ENABLED and STATE["scans"] % 2 == 0:  # каждый 2-й скан, меньше нагрузки
+                try:
+                    liq = scan_liquidity(ex, symbols)
+                    for sym, z in liq:
+                        text = fmt_liquidity_alert(sym, z, DAY_CHANGE.get(sym))
+                        if send_telegram(text):
+                            LIQ_SEEN[(sym, z["kind"])] = time.time()
+                            STATE["liq_alerts"] = STATE.get("liq_alerts", 0) + 1
+                            log(f"Ликвидность: {sym} {z['kind']} touches={z['touches']}")
+                except Exception as e:
+                    log("Ошибка радара ликвидности:", e)
 
             # heartbeat
             if HEARTBEAT_HOURS > 0 and now - last_heartbeat > HEARTBEAT_HOURS * 3600:
                 act = STATE["active_signal"]
-                act_txt = f"{act['symbol']} {act['side']}" if act else "нет"
+                pend = STATE.get("pending_signal")
+                if act:
+                    act_txt = f"открыта {act['symbol']} {act['side']}"
+                elif pend:
+                    act_txt = f"ждёт кнопки {pend.get('symbol')} {pend.get('side')}"
+                else:
+                    act_txt = "нет"
                 send_telegram(
                     f"💓 Бот работает\n"
                     f"Пар: {STATE['pairs']} | Сканов: {STATE['scans']} | Сигналов: {STATE['signals_sent']}\n"
-                    f"Активный: {act_txt}\n"
+                    f"Сделка: {act_txt}\n"
                     f"Дневной PnL: {STATE['daily_pnl_r']:+.2f}R | Закрыто сегодня: {STATE['closed_today']}\n"
                     f"Последний скан: {STATE['last_scan']}"
                 )
@@ -805,21 +1364,78 @@ def scanner_loop():
 # ----------------------------- команды Telegram -----------------------------
 HELP_TEXT = (
     "Команды:\n"
-    "/status — состояние бота и активной позиции\n"
-    "/reset  — снять активный сигнал (0R)\n"
-    "/help   — эта справка\n\n"
+    "/status — состояние бота\n"
+    "/reset  — снять сделку / pending\n"
+    "/help   — справка\n\n"
     "Вход:\n"
-    "• H1: close > EMA200 и EMA50 растёт (лонг) / зеркально\n"
-    "• M15: откат к EMA20 ≤ 8 свечей\n"
-    "• Подтверждение: close > EMA20 и > high предыдущей\n"
-    "• Стоп: экстремум отката ± 0.15×ATR | Цель: 2R\n"
-    "• Риск 0.25% | 1 идея | дневной лимит −1%\n\n"
-    "Сопровождение:\n"
-    "• TP/SL — бот фиксирует результат\n"
-    "• Разворот H1 → 🚨 рекомендация закрыть\n"
-    "• Слом M15 / сильный откат → ⚠️ опасность\n"
-    "• Структура в порядке → держим"
+    "• До 300 активных пар (объём + движение)\n"
+    "• Лонг только если день ≥ 0% (не слив)\n"
+    "• Шорт только если день ≤ 0%\n"
+    "• H1 тренд → откат EMA20 M15 → подтверждение\n"
+    "• Стоп ±0.15×ATR | Цель 2R | Риск 0.25%\n\n"
+    "Кнопки:\n"
+    "• ✅ Открыть — сопровождение TP/SL/опасность\n"
+    "• ⏭ Пропустить — ищем дальше\n"
+    "• 🛑 Закрыть — снять открытую сделку\n\n"
+    "Радар стопов:\n"
+    "• Кластеры свинг-хай/лоу на H1 (≥3 касаний)\n"
+    "• Алерт, когда цена подходит к зоне\n"
+    "• Это наблюдение, не сигнал входа"
 )
+
+
+def handle_callback(cq: dict):
+    """Обработка inline-кнопок."""
+    data = (cq.get("data") or "").strip()
+    cq_id = cq.get("id")
+    chat = cq.get("message", {}).get("chat", {})
+    if str(chat.get("id")) != TG_CHAT:
+        return
+
+    if data == "trade_open":
+        pend = STATE.get("pending_signal")
+        if not pend:
+            answer_callback(cq_id, "Сигнал уже неактуален")
+            send_telegram("Нет сигнала, ожидающего открытия.")
+            return
+        if is_signal_active():
+            answer_callback(cq_id, "Уже есть открытая сделка")
+            return
+        mark_signal_active(pend)
+        answer_callback(cq_id, "Сделка открыта — сопровождаю")
+        base = pend["symbol"].split("/")[0]
+        send_telegram(
+            f"✅ Сделка открыта: {base}USDT {pend['side']}\n"
+            f"Вход ≈ {_fmt_price(pend['entry'])} | Стоп {_fmt_price(pend['stop'])} | "
+            f"TP {_fmt_price(pend['tp'])}\n"
+            f"Бот следит за TP/SL и опасностью.\n"
+            f"Закрыть — кнопкой ниже или /reset",
+            reply_markup=signal_keyboard("active"),
+        )
+        log(f"Пользователь открыл: {pend['symbol']} {pend['side']}")
+
+    elif data == "trade_skip":
+        pend = STATE.get("pending_signal")
+        clear_pending()
+        answer_callback(cq_id, "Пропущено")
+        if pend:
+            base = pend["symbol"].split("/")[0]
+            send_telegram(f"⏭ Пропущено: {base}USDT {pend.get('side')}. Ищем дальше.")
+        else:
+            send_telegram("Нечего пропускать.")
+        log("Сигнал пропущен пользователем")
+
+    elif data == "trade_close":
+        act = STATE.get("active_signal")
+        if not act:
+            answer_callback(cq_id, "Нет открытой сделки")
+            return
+        answer_callback(cq_id, "Закрываю")
+        price = act["entry"]
+        close_active_signal("закрыто кнопкой", 0.0, price)
+
+    else:
+        answer_callback(cq_id, "Неизвестная кнопка")
 
 
 def handle_command(text: str):
@@ -831,15 +1447,25 @@ def handle_command(text: str):
     elif cmd == "/status":
         up = int((time.time() - STATE["started"]) / 60)
         act = STATE["active_signal"]
+        pend = STATE.get("pending_signal")
         if act:
             age = (time.time() - act["sent_at"]) / 60
             st = act.get("status", "open")
-            st_ru = {"open": "в рынке", "hold": "держим", "danger": "⚠️ опасность", "close_suggest": "🚨 закрыть"}.get(st, st)
+            st_ru = {
+                "open": "в рынке",
+                "hold": "держим",
+                "danger": "⚠️ опасность",
+                "close_suggest": "🚨 закрыть",
+            }.get(st, st)
+            day = act.get("day_pct")
+            day_s = f"{day:+.2f}%" if day is not None else "н/д"
             act_txt = (
-                f"{act['symbol']} {act['side']}\n"
-                f"  время: {age:.0f} мин | статус: {st_ru}\n"
+                f"ОТКРЫТА {act['symbol']} {act['side']}\n"
+                f"  день: {day_s} | {age:.0f} мин | {st_ru}\n"
                 f"  макс. плюс: +{act.get('max_favorable_r', 0):.2f}R"
             )
+        elif pend and is_pending():
+            act_txt = f"ЖДЁТ КНОПКИ {pend.get('symbol')} {pend.get('side')}"
         else:
             act_txt = "нет"
         max_loss_r = DAILY_LOSS_LIMIT_PCT / RISK_PCT
@@ -847,27 +1473,29 @@ def handle_command(text: str):
             f"Статус inflow_scanner_v4_full\n"
             f"{'━' * 28}\n"
             f"Аптайм: {up} мин\n"
-            f"Пар в скане: {STATE['pairs']} "
-            f"(≥{MIN_VOLUME/1e6:.0f}M, |Δ|≥{MIN_CHANGE_PCT}%, ATR≥{MIN_ATR_PCT}%)\n"
-            f"Сканов: {STATE['scans']}\n"
-            f"Сигналов: {STATE['signals_sent']}\n"
+            f"Пар: {STATE['pairs']} / {TOP_N}\n"
+            f"Фильтр: ≥{MIN_VOLUME/1e6:.0f}M, |Δ|≥{MIN_CHANGE_PCT}%, ATR≥{MIN_ATR_PCT}%\n"
+            f"День: long≥{LONG_MIN_DAY_PCT:+g}% short≤{SHORT_MAX_DAY_PCT:+g}%\n"
+            f"Сканов: {STATE['scans']} | Сигналов: {STATE['signals_sent']} | "
+            f"Ликв.: {STATE.get('liq_alerts', 0)}\n"
             f"\n"
-            f"Активный сигнал:\n{act_txt}\n"
+            f"Сделка:\n{act_txt}\n"
             f"\n"
             f"Дневной PnL: {STATE['daily_pnl_r']:+.2f}R (лимит −{max_loss_r:.0f}R)\n"
             f"Закрыто сегодня: {STATE['closed_today']}\n"
-            f"Последний скан: {STATE['last_scan']}\n"
-            f"Лимит дня: {'ДОСТИГНУТ' if is_daily_limit_hit() else 'ок'}"
+            f"Последний скан: {STATE['last_scan']}"
         )
 
     elif cmd == "/reset":
+        if STATE.get("pending_signal"):
+            clear_pending()
+            send_telegram("Pending-сигнал сброшен.")
         act = STATE["active_signal"]
         if act is None:
-            send_telegram("Активного сигнала нет.")
+            if not STATE.get("pending_signal"):
+                send_telegram("Нечего сбрасывать.")
         else:
-            price = act["entry"]
-            close_active_signal("ручной сброс /reset", 0.0, price)
-            send_telegram("Активный сигнал сброшен (0R).")
+            close_active_signal("ручной сброс /reset", 0.0, act["entry"])
 
     else:
         send_telegram("Неизвестная команда.\n" + HELP_TEXT)
@@ -882,7 +1510,7 @@ def telegram_commands_loop():
             f"{base}/setMyCommands",
             json={"commands": [
                 {"command": "status", "description": "Состояние бота"},
-                {"command": "reset", "description": "Сбросить активный сигнал"},
+                {"command": "reset", "description": "Сбросить сделку"},
                 {"command": "help", "description": "Справка"},
             ]},
             timeout=15,
@@ -910,6 +1538,9 @@ def telegram_commands_loop():
                 continue
             for upd in resp.json().get("result", []):
                 offset = upd["update_id"] + 1
+                if "callback_query" in upd:
+                    handle_callback(upd["callback_query"])
+                    continue
                 msg = upd.get("message") or {}
                 if str(msg.get("chat", {}).get("id")) != TG_CHAT:
                     continue
