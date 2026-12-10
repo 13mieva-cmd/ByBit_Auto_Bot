@@ -73,6 +73,16 @@ ACTIVE_HOURS = 18
 PRICE_CHECK_SEC = 90
 PENDING_TTL_SEC = 45 * 60   # сигнал без «Открыть» живёт 45 мин
 
+# Фильтры ложных пробоев (false breakout)
+FB_MAX_SWEEP_ATR = float(os.getenv("FB_MAX_SWEEP_ATR", "1.8"))     # прокол не глубже N×ATR
+FB_MIN_WICK_ATR = float(os.getenv("FB_MIN_WICK_ATR", "0.40"))      # мин. фитиль sweep
+FB_MIN_RECLAIM_ATR = float(os.getenv("FB_MIN_RECLAIM_ATR", "0.25")) # мин. возврат внутрь
+FB_MAX_BARS_AFTER = int(os.getenv("FB_MAX_BARS_AFTER", "4"))       # reclaim не позже N свечей
+FB_REQUIRE_VOL = os.getenv("FB_REQUIRE_VOL", "1").strip() == "1"   # объём на reclaim ≥ avg
+FB_VOL_MULT = float(os.getenv("FB_VOL_MULT", "1.15"))
+FB_REQUIRE_CLOSE_INSIDE = os.getenv("FB_REQUIRE_CLOSE_INSIDE", "1").strip() == "1"
+FB_CONF_BODY_MIN = float(os.getenv("FB_CONF_BODY_MIN", "0.25"))    # тело conf ≥ N×ATR
+
 # Радар зон стопов (кластеры) — выключается LIQ_ENABLED=0
 LIQ_ENABLED = os.getenv("LIQ_ENABLED", "0").strip() == "1"
 LIQ_MIN_TOUCHES = int(os.getenv("LIQ_MIN_TOUCHES", "3"))
@@ -222,6 +232,7 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["ema50"] = ema(df["close"], 50)
     df["ema200"] = ema(df["close"], 200)
     df["atr"] = atr(df, 14)
+    df["vol_ma"] = df["volume"].rolling(20).mean()
     return df
 
 
@@ -519,12 +530,25 @@ def h1_trend(df_h1: pd.DataFrame) -> int:
     return 0
 
 
+def _vol_ok(row) -> bool:
+    if not FB_REQUIRE_VOL:
+        return True
+    vm = float(row.vol_ma) if row.vol_ma and not (row.vol_ma != row.vol_ma) else 0
+    if vm <= 0:
+        return True
+    return float(row.volume) >= FB_VOL_MULT * vm
+
+
 def find_pullback_signal(df_m15: pd.DataFrame, trend: int) -> dict | None:
     """
-    Вход только при снятии ликвидности / стопов:
-      Лонг: в окне отката был прокол минимума (sweep) ниже локальных лоёв или EMA20,
-            затем закрытие обратно выше EMA20 и выше high предыдущей свечи.
-      Шорт: зеркально — прокол максимума и закрытие обратно ниже.
+    Liquidity sweep + фильтры ложного пробоя:
+      1) Прокол локального экстремума с фитилём (снятие стопов)
+      2) Глубина прокола ограничена (не «настоящий» трендовый пробой)
+      3) Быстрый reclaim внутрь (1..FB_MAX_BARS_AFTER свечей)
+      4) Подтверждение: close обратно за EMA20 и за prev high/low
+      5) Тело подтверждающей свечи не микроскопическое
+      6) Опционально: объём на reclaim ≥ средний
+      7) Close conf не продолжает пробой (остаётся «внутри» структуры)
     """
     if trend == 0 or len(df_m15) < MAX_PULLBACK_BARS + 12:
         return None
@@ -535,62 +559,91 @@ def find_pullback_signal(df_m15: pd.DataFrame, trend: int) -> dict | None:
     if atr_val <= 0:
         return None
 
-    atr_pct = float(conf.atr) / float(conf.close) * 100
+    atr_pct = atr_val / float(conf.close) * 100
     if atr_pct < MIN_ATR_PCT:
         return None
 
-    # Окно поиска sweep: до 8 свечей перед подтверждающей
-    window = df_m15.iloc[-(MAX_PULLBACK_BARS + 2):-1]  # без conf
+    conf_body = abs(float(conf.close) - float(conf.open))
+    if conf_body < FB_CONF_BODY_MIN * atr_val:
+        return None  # слабое подтверждение
+
+    # окно: sweep + reclaim, conf — отдельно
+    window = df_m15.iloc[-(MAX_PULLBACK_BARS + 2):-1]
     if len(window) < 3:
         return None
 
-    if trend == 1:  # LONG — снятие стопов снизу
-        if not (conf.close > conf.ema20 and conf.close > prev.high):
+    if trend == 1:  # LONG
+        if not (float(conf.close) > float(conf.ema20) and float(conf.close) > float(prev.high)):
             return None
+        if float(conf.close) < float(conf.open):
+            return None  # conf должна быть бычьей
 
-        # локальный минимум до последней свечи окна (для сравнения sweep)
-        sweep_found = False
-        sweep_low = None
-        sweep_bar_i = None
+        best = None  # (j, sweep_low, level, depth_atr)
         for j in range(1, len(window)):
             row = window.iloc[j]
-            prior = window.iloc[:j]
+            prior = window.iloc[max(0, j - 6):j]
             if len(prior) < 2:
                 continue
-            prior_ll = float(prior["low"].min())
-            # прокол: low ниже prior LL и ниже EMA20, с длинным нижним фитилём
-            wick = float(min(row.open, row.close) - row.low)
-            body = abs(float(row.close - row.open))
-            if row.low < prior_ll and row.low <= row.ema20 and wick >= 0.35 * atr_val:
-                # закрытие этой же или следующей вернулось внутрь — засчитываем
-                if float(row.close) > row.low + 0.25 * atr_val:
-                    sweep_found = True
-                    sweep_low = float(row.low)
-                    sweep_bar_i = j
-                    break
-                # либо следующая свеча в окне закрылась выше
-                if j + 1 < len(window):
-                    nxt = window.iloc[j + 1]
-                    if float(nxt.close) > float(row.low) + 0.2 * atr_val:
-                        sweep_found = True
-                        sweep_low = float(row.low)
-                        sweep_bar_i = j
-                        break
+            level = float(prior["low"].min())
+            sweep_low = float(row.low)
+            if sweep_low >= level:
+                continue
+            if sweep_low > float(row.ema20) and sweep_low > level:
+                continue
 
-        if not sweep_found or sweep_low is None:
+            depth = level - sweep_low
+            depth_atr = depth / atr_val
+            if depth_atr < 0.15 or depth_atr > FB_MAX_SWEEP_ATR:
+                continue  # слишком мелкий шум или слишком глубокий = не false break
+
+            wick = float(min(row.open, row.close) - row.low)
+            if wick < FB_MIN_WICK_ATR * atr_val:
+                continue
+
+            # reclaim: close вернулся выше level в пределах N свечей (включая sweep-бар)
+            reclaimed = False
+            reclaim_i = None
+            for k in range(j, min(j + 1 + FB_MAX_BARS_AFTER, len(window))):
+                rr = window.iloc[k]
+                if float(rr.close) >= level + FB_MIN_RECLAIM_ATR * atr_val * 0.5:
+                    if float(rr.close) > float(rr.low) + FB_MIN_RECLAIM_ATR * atr_val * 0.3:
+                        reclaimed = True
+                        reclaim_i = k
+                        break
+            if not reclaimed:
+                continue
+
+            # close sweep-бара не должен закрыться сильно ниже level (настоящий пробой)
+            if FB_REQUIRE_CLOSE_INSIDE and float(row.close) < level - 0.35 * atr_val:
+                # допустимо, если следующая сразу вернула
+                if reclaim_i == j:
+                    continue
+
+            if best is None or depth_atr < best[3]:
+                best = (j, sweep_low, level, depth_atr, reclaim_i)
+
+        if best is None:
+            return None
+        j, sweep_low, level, depth_atr, reclaim_i = best
+
+        # объём на reclaim / conf
+        rec_row = window.iloc[reclaim_i] if reclaim_i is not None else conf
+        if not _vol_ok(rec_row) and not _vol_ok(conf):
             return None
 
-        # подтверждающая тоже не должна быть глубоко под EMA
-        if conf.close < conf.ema20:
+        # conf не проваливается снова под level
+        if float(conf.low) < sweep_low:
+            return None
+        if float(conf.close) < level:
             return None
 
         stop = sweep_low - ATR_STOP_MULT * atr_val
         entry = float(conf.close)
         risk = entry - stop
-        if risk <= 0 or risk / entry > 0.04:  # стоп не шире 4%
+        if risk <= 0 or risk / entry > 0.04:
             return None
         tp = entry + RR_TARGET * risk
-        bars = len(window) - (sweep_bar_i or 0)
+        bars = len(window) - j
 
         return {
             "side": "LONG",
@@ -601,67 +654,94 @@ def find_pullback_signal(df_m15: pd.DataFrame, trend: int) -> dict | None:
             "risk": risk,
             "pullback_extreme": sweep_low,
             "sweep_level": sweep_low,
+            "break_level": level,
+            "sweep_depth_atr": depth_atr,
             "bars": max(1, bars),
             "atr": atr_val,
             "ts": int(conf.ts),
-            "setup": "liquidity_sweep",
+            "setup": "liquidity_sweep_fb",
         }
 
-    else:  # SHORT — снятие стопов сверху
-        if not (conf.close < conf.ema20 and conf.close < prev.low):
-            return None
+    # SHORT
+    if not (float(conf.close) < float(conf.ema20) and float(conf.close) < float(prev.low)):
+        return None
+    if float(conf.close) > float(conf.open):
+        return None
 
-        sweep_found = False
-        sweep_high = None
-        sweep_bar_i = None
-        for j in range(1, len(window)):
-            row = window.iloc[j]
-            prior = window.iloc[:j]
-            if len(prior) < 2:
-                continue
-            prior_hh = float(prior["high"].max())
-            wick = float(row.high - max(row.open, row.close))
-            if row.high > prior_hh and row.high >= row.ema20 and wick >= 0.35 * atr_val:
-                if float(row.close) < row.high - 0.25 * atr_val:
-                    sweep_found = True
-                    sweep_high = float(row.high)
-                    sweep_bar_i = j
+    best = None
+    for j in range(1, len(window)):
+        row = window.iloc[j]
+        prior = window.iloc[max(0, j - 6):j]
+        if len(prior) < 2:
+            continue
+        level = float(prior["high"].max())
+        sweep_high = float(row.high)
+        if sweep_high <= level:
+            continue
+
+        depth = sweep_high - level
+        depth_atr = depth / atr_val
+        if depth_atr < 0.15 or depth_atr > FB_MAX_SWEEP_ATR:
+            continue
+
+        wick = float(row.high - max(row.open, row.close))
+        if wick < FB_MIN_WICK_ATR * atr_val:
+            continue
+
+        reclaimed = False
+        reclaim_i = None
+        for k in range(j, min(j + 1 + FB_MAX_BARS_AFTER, len(window))):
+            rr = window.iloc[k]
+            if float(rr.close) <= level - FB_MIN_RECLAIM_ATR * atr_val * 0.5:
+                if float(rr.high) - float(rr.close) >= FB_MIN_RECLAIM_ATR * atr_val * 0.3 or float(rr.close) < level:
+                    reclaimed = True
+                    reclaim_i = k
                     break
-                if j + 1 < len(window):
-                    nxt = window.iloc[j + 1]
-                    if float(nxt.close) < float(row.high) - 0.2 * atr_val:
-                        sweep_found = True
-                        sweep_high = float(row.high)
-                        sweep_bar_i = j
-                        break
+        if not reclaimed:
+            continue
 
-        if not sweep_found or sweep_high is None:
-            return None
-        if conf.close > conf.ema20:
-            return None
+        if FB_REQUIRE_CLOSE_INSIDE and float(row.close) > level + 0.35 * atr_val:
+            if reclaim_i == j:
+                continue
 
-        stop = sweep_high + ATR_STOP_MULT * atr_val
-        entry = float(conf.close)
-        risk = stop - entry
-        if risk <= 0 or risk / entry > 0.04:
-            return None
-        tp = entry - RR_TARGET * risk
-        bars = len(window) - (sweep_bar_i or 0)
+        if best is None or depth_atr < best[3]:
+            best = (j, sweep_high, level, depth_atr, reclaim_i)
 
-        return {
-            "side": "SHORT",
-            "dir": -1,
-            "entry": entry,
-            "stop": stop,
-            "tp": tp,
-            "risk": risk,
-            "pullback_extreme": sweep_high,
-            "sweep_level": sweep_high,
-            "bars": max(1, bars),
-            "atr": atr_val,
-            "ts": int(conf.ts),
-            "setup": "liquidity_sweep",
-        }
+    if best is None:
+        return None
+    j, sweep_high, level, depth_atr, reclaim_i = best
+    rec_row = window.iloc[reclaim_i] if reclaim_i is not None else conf
+    if not _vol_ok(rec_row) and not _vol_ok(conf):
+        return None
+    if float(conf.high) > sweep_high:
+        return None
+    if float(conf.close) > level:
+        return None
+
+    stop = sweep_high + ATR_STOP_MULT * atr_val
+    entry = float(conf.close)
+    risk = stop - entry
+    if risk <= 0 or risk / entry > 0.04:
+        return None
+    tp = entry - RR_TARGET * risk
+    bars = len(window) - j
+
+    return {
+        "side": "SHORT",
+        "dir": -1,
+        "entry": entry,
+        "stop": stop,
+        "tp": tp,
+        "risk": risk,
+        "pullback_extreme": sweep_high,
+        "sweep_level": sweep_high,
+        "break_level": level,
+        "sweep_depth_atr": depth_atr,
+        "bars": max(1, bars),
+        "atr": atr_val,
+        "ts": int(conf.ts),
+        "setup": "liquidity_sweep_fb",
+    }
 
 
 def find_early_approach(df_m15: pd.DataFrame, trend: int) -> dict | None:
@@ -1276,7 +1356,8 @@ def fmt_signal(sig: dict) -> str:
         f"{side_emoji}  {base}USDT   ·   {side_ru}\n"
         f"{'━' * 28}\n"
         f"Тренд H1 → Снятие стопов → Подтверждение\n"
-        f"Сетап: Liquidity Sweep\n"
+        f"Сетап: Sweep + фильтр ложного пробоя\n"
+        f"Глубина прокола: {sig.get('sweep_depth_atr', 0):.2f} ATR\n"
         f"День: {day_txt}\n"
         f"\n"
         f"🔬 Микроструктура\n"
@@ -1743,8 +1824,9 @@ HELP_TEXT = (
     "/help   — справка\n\n"
     "Вход:\n"
     "• 👀 Сначала: «цена подходит» + график\n"
-    "• Затем: основной сигнал (liquidity sweep) + кнопки\n"
-    "• Лонг только если день ≥ 0% | шорт если день ≤ 0%\n"
+    "• Затем: sweep + фильтр ложного пробоя + кнопки\n"
+    "• Ложный пробой: глубина, фитиль, быстрый reclaim, объём\n"
+    "• Лонг если день ≥ 0% | шорт если день ≤ 0%\n"
     "• Стоп ±0.15×ATR | Цель 2R | Риск 0.25%\n\n"
     "Кнопки (только на основном сигнале):\n"
     "• ✅ Открыть · ⏭ Пропустить · 🛑 Закрыть\n\n"
