@@ -103,6 +103,14 @@ OBI_MIN_LONG = float(os.getenv("OBI_MIN_LONG", "0.12"))     # лонг: биды
 OBI_MAX_SHORT = float(os.getenv("OBI_MAX_SHORT", "-0.12"))  # шорт: аски сильнее
 OBI_SOFT = os.getenv("OBI_SOFT", "0").strip() == "1"        # 1 = только в карточку
 
+# Bybit Demo / реальное исполнение (только после кнопки «Открыть»)
+BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()
+BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
+TRADE_ENABLED = os.getenv("TRADE_ENABLED", "0").strip() == "1"
+BYBIT_DEMO = os.getenv("BYBIT_DEMO", "1").strip() == "1"   # 1 = demo api-demo.bybit.com
+LEVERAGE = int(float(os.getenv("LEVERAGE", "5")))
+MARGIN_MODE = os.getenv("MARGIN_MODE", "isolated").strip()  # isolated | cross
+
 # symbol -> day change % (обновляется с вселенной)
 DAY_CHANGE: dict[str, float] = {}
 # (symbol, side) -> last alert time
@@ -964,6 +972,158 @@ def mark_signal_pending(sig: dict):
     }
 
 
+# ----------------------------- Bybit Demo / торговля -----------------------------
+_TRADE_EX = None
+
+
+def get_trade_exchange():
+    """
+    Биржа для ордеров. Public-скан идёт без ключей на mainnet.
+    Demo: enable_demo_trading(True) → api-demo.bybit.com
+    Ключ нужно создать В режиме Demo Trading на Bybit.
+    """
+    global _TRADE_EX
+    if _TRADE_EX is not None:
+        return _TRADE_EX
+    if not BYBIT_API_KEY or not BYBIT_API_SECRET:
+        return None
+    ex = ccxt.bybit({
+        "apiKey": BYBIT_API_KEY,
+        "secret": BYBIT_API_SECRET,
+        "enableRateLimit": True,
+        "options": {"defaultType": "swap"},
+    })
+    if BYBIT_DEMO:
+        try:
+            if hasattr(ex, "enable_demo_trading"):
+                ex.enable_demo_trading(True)
+            else:
+                # fallback для старых ccxt
+                ex.urls["api"] = {
+                    **ex.urls.get("api", {}),
+                    "public": "https://api-demo.bybit.com",
+                    "private": "https://api-demo.bybit.com",
+                }
+        except Exception as e:
+            log("enable_demo_trading:", e)
+    _TRADE_EX = ex
+    return _TRADE_EX
+
+
+def _amount_for_signal(ex, sig: dict) -> float:
+    qty = position_size(sig["entry"], sig["stop"])
+    try:
+        ex.load_markets()
+        qty = float(ex.amount_to_precision(sig["symbol"], qty))
+    except Exception:
+        qty = float(f"{qty:.6f}")
+    return max(qty, 0.0)
+
+
+def open_exchange_trade(sig: dict) -> dict:
+    """
+    Открывает market-сделку на Bybit (demo/live) + SL/TP если доступны.
+    Возвращает {ok, msg, order_id, amount}.
+    """
+    if not TRADE_ENABLED:
+        return {"ok": False, "msg": "TRADE_ENABLED=0 — только сигнал, без ордера"}
+    ex = get_trade_exchange()
+    if ex is None:
+        return {"ok": False, "msg": "Нет BYBIT_API_KEY / BYBIT_API_SECRET"}
+
+    symbol = sig["symbol"]
+    side = "buy" if sig["dir"] == 1 else "sell"
+    amount = _amount_for_signal(ex, sig)
+    if amount <= 0:
+        return {"ok": False, "msg": "Объём = 0 после округления"}
+
+    try:
+        # плечо / маржа (best effort)
+        try:
+            if MARGIN_MODE == "isolated":
+                ex.set_margin_mode("isolated", symbol)
+            else:
+                ex.set_margin_mode("cross", symbol)
+        except Exception as e:
+            log("set_margin_mode:", str(e)[:120])
+        try:
+            ex.set_leverage(LEVERAGE, symbol)
+        except Exception as e:
+            log("set_leverage:", str(e)[:120])
+
+        params = {
+            "stopLoss": {"triggerPrice": float(sig["stop"])},
+            "takeProfit": {"triggerPrice": float(sig["tp"])},
+        }
+        order = None
+        try:
+            order = ex.create_order(symbol, "market", side, amount, None, params)
+        except Exception as e1:
+            log("order+SL/TP failed, plain market:", str(e1)[:160])
+            order = ex.create_order(symbol, "market", side, amount)
+            # отдельные SL/TP
+            try:
+                close_side = "sell" if side == "buy" else "buy"
+                ex.create_order(
+                    symbol, "market", close_side, amount, None,
+                    {"stopLossPrice": float(sig["stop"]), "reduceOnly": True},
+                )
+            except Exception as e2:
+                log("separate SL:", str(e2)[:120])
+            try:
+                close_side = "sell" if side == "buy" else "buy"
+                ex.create_order(
+                    symbol, "limit", close_side, amount, float(sig["tp"]),
+                    {"reduceOnly": True},
+                )
+            except Exception as e3:
+                log("separate TP:", str(e3)[:120])
+
+        oid = None
+        if order:
+            oid = order.get("id") or (order.get("info") or {}).get("orderId")
+        mode = "DEMO" if BYBIT_DEMO else "LIVE"
+        return {
+            "ok": True,
+            "msg": f"{mode} market {side} {amount} {symbol.split('/')[0]}",
+            "order_id": oid,
+            "amount": amount,
+        }
+    except Exception as e:
+        return {"ok": False, "msg": f"Ошибка ордера: {str(e)[:220]}"}
+
+
+def close_exchange_trade(act: dict) -> dict:
+    """Закрывает позицию reduce-only market."""
+    if not TRADE_ENABLED:
+        return {"ok": False, "msg": "TRADE_ENABLED=0"}
+    ex = get_trade_exchange()
+    if ex is None:
+        return {"ok": False, "msg": "Нет API ключей"}
+    symbol = act["symbol"]
+    try:
+        # пробуем закрыть через amount из позиции
+        amount = act.get("trade_amount")
+        if not amount:
+            try:
+                positions = ex.fetch_positions([symbol])
+                for p in positions:
+                    contracts = abs(float(p.get("contracts") or 0))
+                    if contracts > 0:
+                        amount = contracts
+                        break
+            except Exception as e:
+                log("fetch_positions:", str(e)[:120])
+        if not amount:
+            return {"ok": False, "msg": "Не найден размер позиции"}
+        side = "sell" if act["dir"] == 1 else "buy"
+        order = ex.create_order(symbol, "market", side, float(amount), None, {"reduceOnly": True})
+        oid = order.get("id") if order else None
+        return {"ok": True, "msg": f"Закрыто {amount}", "order_id": oid}
+    except Exception as e:
+        return {"ok": False, "msg": f"Ошибка закрытия: {str(e)[:220]}"}
+
+
 def mark_signal_active(sig: dict):
     STATE["active_signal"] = {
         "symbol": sig["symbol"],
@@ -980,6 +1140,9 @@ def mark_signal_active(sig: dict):
         "last_alert_at": 0.0,
         "max_favorable_r": 0.0,
         "status": "open",
+        "trade_amount": sig.get("trade_amount"),
+        "order_id": sig.get("order_id"),
+        "traded": bool(sig.get("traded")),
     }
     STATE["pending_signal"] = None
 
@@ -997,6 +1160,14 @@ def close_active_signal(reason: str, pnl_r: float, price: float):
     act = STATE["active_signal"]
     if act is None:
         return
+
+    exch_line = ""
+    if act.get("traded") and reason not in ("стоп", "цель 2R"):
+        # стоп/tp на бирже могли закрыть сами; при ручном/таймауте — закрываем
+        cres = close_exchange_trade(act)
+        exch_line = f"\nБиржа: {cres.get('msg')}"
+    elif act.get("traded") and reason in ("стоп", "цель 2R"):
+        exch_line = "\nБиржа: проверьте позицию (SL/TP могли сработать сами)"
 
     STATE["daily_pnl_r"] += pnl_r
     STATE["closed_today"] += 1
@@ -1018,7 +1189,8 @@ def close_active_signal(reason: str, pnl_r: float, price: float):
         f"\n"
         f"Причина:  {reason}\n"
         f"Цена:     {_fmt_price(price)}\n"
-        f"Результат: {pnl_r:+.1f}R\n"
+        f"Результат: {pnl_r:+.1f}R"
+        f"{exch_line}\n"
         f"\n"
         f"Дневной PnL: {STATE['daily_pnl_r']:+.2f}R\n"
         f"Лимит дня:   −{DAILY_LOSS_LIMIT_PCT / RISK_PCT:.0f}R\n"
@@ -1690,6 +1862,9 @@ def scanner_loop():
         f"Ранние алерты: {'ВКЛ' if EARLY_ENABLED else 'выкл'} | "
         f"Зоны стопов: {'ВКЛ' if LIQ_ENABLED else 'выкл'} | "
         f"OBI: {'ВКЛ' if OBI_ENABLED else 'выкл'}\n"
+        f"Торговля: {'ВКЛ' if TRADE_ENABLED else 'выкл'} | "
+        f"{'DEMO' if BYBIT_DEMO else 'LIVE'} | "
+        f"ключи: {'есть' if BYBIT_API_KEY and BYBIT_API_SECRET else 'нет'}\n"
         f"\n"
         f"/status /reset /help"
     )
@@ -1831,9 +2006,9 @@ HELP_TEXT = (
     "Кнопки (только на основном сигнале):\n"
     "• ✅ Открыть · ⏭ Пропустить · 🛑 Закрыть\n\n"
     "Переменные:\n"
-    "• EARLY_ENABLED=1/0 — ранние алерты\n"
-    "• LIQ_ENABLED=0/1 — зоны стопов (кластеры), по умолчанию выкл\n"
-    "• OBI_ENABLED=1/0 — фильтр стакана"
+    "• EARLY_ENABLED / LIQ_ENABLED / OBI_ENABLED\n"
+    "• TRADE_ENABLED=1 + BYBIT_API_KEY/SECRET — ордера\n"
+    "• BYBIT_DEMO=1 — demo (api-demo), 0 — live"
 )
 
 
@@ -1854,18 +2029,29 @@ def handle_callback(cq: dict):
         if is_signal_active():
             answer_callback(cq_id, "Уже есть открытая сделка")
             return
-        mark_signal_active(pend)
-        answer_callback(cq_id, "Сделка открыта — сопровождаю")
+        answer_callback(cq_id, "Открываю…")
         base = pend["symbol"].split("/")[0]
+        trade_info = open_exchange_trade(pend)
+        if trade_info.get("ok"):
+            pend["traded"] = True
+            pend["trade_amount"] = trade_info.get("amount")
+            pend["order_id"] = trade_info.get("order_id")
+            trade_line = f"🏛 Биржа: {trade_info.get('msg')}\nOrder: {trade_info.get('order_id')}"
+        else:
+            pend["traded"] = False
+            trade_line = f"ℹ️ Ордер не отправлен: {trade_info.get('msg')}\n(сопровождение сигнала всё равно активно)"
+        mark_signal_active(pend)
+        mode = "DEMO" if BYBIT_DEMO else "LIVE"
         send_telegram(
-            f"✅ Сделка открыта: {base}USDT {pend['side']}\n"
+            f"✅ Сделка принята: {base}USDT {pend['side']} [{mode}]\n"
             f"Вход ≈ {_fmt_price(pend['entry'])} | Стоп {_fmt_price(pend['stop'])} | "
             f"TP {_fmt_price(pend['tp'])}\n"
+            f"{trade_line}\n"
             f"Бот следит за TP/SL и опасностью.\n"
-            f"Закрыть — кнопкой ниже или /reset",
+            f"Закрыть — кнопкой или /reset",
             reply_markup=signal_keyboard("active"),
         )
-        log(f"Пользователь открыл: {pend['symbol']} {pend['side']}")
+        log(f"Open: {pend['symbol']} {pend['side']} traded={pend.get('traded')} {trade_info.get('msg')}")
 
     elif data == "trade_skip":
         pend = STATE.get("pending_signal")
@@ -1884,6 +2070,11 @@ def handle_callback(cq: dict):
             answer_callback(cq_id, "Нет открытой сделки")
             return
         answer_callback(cq_id, "Закрываю")
+        if act.get("traded"):
+            cres = close_exchange_trade(act)
+            send_telegram(
+                f"Биржа: {'✅ ' if cres.get('ok') else '⚠️ '}{cres.get('msg')}"
+            )
         price = act["entry"]
         close_active_signal("закрыто кнопкой", 0.0, price)
 
