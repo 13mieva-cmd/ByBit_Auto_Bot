@@ -25,17 +25,26 @@ Telegram-сканер сигналов по правилам:
 Это инструмент для проверки гипотезы, а не торговый совет и не гарантия прибыли.
 """
 
+import json
 import os
 import threading
 import time
 import traceback
 from datetime import datetime, timezone, date
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import ccxt
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.patches import FancyBboxPatch
 import numpy as np
 import pandas as pd
 import requests
+
+CHART_DIR = Path("/tmp/inflow_charts")
+CHART_DIR.mkdir(parents=True, exist_ok=True)
 
 # ----------------------------- настройки -----------------------------
 TG_TOKEN = os.getenv("TG_TOKEN", "").strip()
@@ -125,6 +134,32 @@ def send_telegram(text: str, reply_markup: dict | None = None) -> dict | None:
             log("Telegram:", r.status_code, r.text[:200])
         except Exception as e:
             log("Telegram ошибка:", e)
+        time.sleep(2 * (attempt + 1))
+    return None
+
+
+def send_telegram_photo(image_path: str, caption: str, reply_markup: dict | None = None) -> dict | None:
+    """Отправляет фото с подписью (карточка + график)."""
+    if not TG_TOKEN or not TG_CHAT:
+        log("TG не задан, фото не отправлено")
+        return None
+    data = {"chat_id": TG_CHAT, "caption": caption[:1024]}
+    if reply_markup is not None:
+        data["reply_markup"] = json.dumps(reply_markup)
+    for attempt in range(3):
+        try:
+            with open(image_path, "rb") as f:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
+                    data=data,
+                    files={"photo": f},
+                    timeout=30,
+                )
+            if r.status_code == 200:
+                return r.json().get("result")
+            log("Telegram photo:", r.status_code, r.text[:200])
+        except Exception as e:
+            log("Telegram photo ошибка:", e)
         time.sleep(2 * (attempt + 1))
     return None
 
@@ -479,44 +514,77 @@ def h1_trend(df_h1: pd.DataFrame) -> int:
 
 
 def find_pullback_signal(df_m15: pd.DataFrame, trend: int) -> dict | None:
-    """Ищет подтверждённый откат на последней закрытой M15-свече."""
-    if trend == 0 or len(df_m15) < MAX_PULLBACK_BARS + 5:
+    """
+    Вход только при снятии ликвидности / стопов:
+      Лонг: в окне отката был прокол минимума (sweep) ниже локальных лоёв или EMA20,
+            затем закрытие обратно выше EMA20 и выше high предыдущей свечи.
+      Шорт: зеркально — прокол максимума и закрытие обратно ниже.
+    """
+    if trend == 0 or len(df_m15) < MAX_PULLBACK_BARS + 12:
         return None
 
     conf = df_m15.iloc[-1]
     prev = df_m15.iloc[-2]
+    atr_val = float(conf.atr)
+    if atr_val <= 0:
+        return None
 
-    # Монета должна «ходить»: ATR% на M15 не ниже порога
-    atr_pct = (float(conf.atr) / float(conf.close) * 100) if conf.close else 0
+    atr_pct = float(conf.atr) / float(conf.close) * 100
     if atr_pct < MIN_ATR_PCT:
         return None
 
-    if trend == 1:  # LONG
+    # Окно поиска sweep: до 8 свечей перед подтверждающей
+    window = df_m15.iloc[-(MAX_PULLBACK_BARS + 2):-1]  # без conf
+    if len(window) < 3:
+        return None
+
+    if trend == 1:  # LONG — снятие стопов снизу
         if not (conf.close > conf.ema20 and conf.close > prev.high):
             return None
 
-        lookback = df_m15.iloc[-(MAX_PULLBACK_BARS + 1):-1]
-        touch_idx = None
-        for i in range(len(lookback)):
-            row = lookback.iloc[i]
-            if row.low <= row.ema20:
-                touch_idx = i
-                break
-        if touch_idx is None:
+        # локальный минимум до последней свечи окна (для сравнения sweep)
+        sweep_found = False
+        sweep_low = None
+        sweep_bar_i = None
+        for j in range(1, len(window)):
+            row = window.iloc[j]
+            prior = window.iloc[:j]
+            if len(prior) < 2:
+                continue
+            prior_ll = float(prior["low"].min())
+            # прокол: low ниже prior LL и ниже EMA20, с длинным нижним фитилём
+            wick = float(min(row.open, row.close) - row.low)
+            body = abs(float(row.close - row.open))
+            if row.low < prior_ll and row.low <= row.ema20 and wick >= 0.35 * atr_val:
+                # закрытие этой же или следующей вернулось внутрь — засчитываем
+                if float(row.close) > row.low + 0.25 * atr_val:
+                    sweep_found = True
+                    sweep_low = float(row.low)
+                    sweep_bar_i = j
+                    break
+                # либо следующая свеча в окне закрылась выше
+                if j + 1 < len(window):
+                    nxt = window.iloc[j + 1]
+                    if float(nxt.close) > float(row.low) + 0.2 * atr_val:
+                        sweep_found = True
+                        sweep_low = float(row.low)
+                        sweep_bar_i = j
+                        break
+
+        if not sweep_found or sweep_low is None:
             return None
 
-        pullback_bars = lookback.iloc[touch_idx:]
-        if len(pullback_bars) > MAX_PULLBACK_BARS:
+        # подтверждающая тоже не должна быть глубоко под EMA
+        if conf.close < conf.ema20:
             return None
 
-        pullback_low = float(pullback_bars["low"].min())
-        atr_val = float(conf.atr)
-        stop = pullback_low - ATR_STOP_MULT * atr_val
+        stop = sweep_low - ATR_STOP_MULT * atr_val
         entry = float(conf.close)
         risk = entry - stop
-        if risk <= 0:
+        if risk <= 0 or risk / entry > 0.04:  # стоп не шире 4%
             return None
         tp = entry + RR_TARGET * risk
+        bars = len(window) - (sweep_bar_i or 0)
 
         return {
             "side": "LONG",
@@ -525,38 +593,54 @@ def find_pullback_signal(df_m15: pd.DataFrame, trend: int) -> dict | None:
             "stop": stop,
             "tp": tp,
             "risk": risk,
-            "pullback_extreme": pullback_low,
-            "bars": len(pullback_bars),
+            "pullback_extreme": sweep_low,
+            "sweep_level": sweep_low,
+            "bars": max(1, bars),
             "atr": atr_val,
             "ts": int(conf.ts),
+            "setup": "liquidity_sweep",
         }
 
-    else:  # SHORT
+    else:  # SHORT — снятие стопов сверху
         if not (conf.close < conf.ema20 and conf.close < prev.low):
             return None
 
-        lookback = df_m15.iloc[-(MAX_PULLBACK_BARS + 1):-1]
-        touch_idx = None
-        for i in range(len(lookback)):
-            row = lookback.iloc[i]
-            if row.high >= row.ema20:
-                touch_idx = i
-                break
-        if touch_idx is None:
+        sweep_found = False
+        sweep_high = None
+        sweep_bar_i = None
+        for j in range(1, len(window)):
+            row = window.iloc[j]
+            prior = window.iloc[:j]
+            if len(prior) < 2:
+                continue
+            prior_hh = float(prior["high"].max())
+            wick = float(row.high - max(row.open, row.close))
+            if row.high > prior_hh and row.high >= row.ema20 and wick >= 0.35 * atr_val:
+                if float(row.close) < row.high - 0.25 * atr_val:
+                    sweep_found = True
+                    sweep_high = float(row.high)
+                    sweep_bar_i = j
+                    break
+                if j + 1 < len(window):
+                    nxt = window.iloc[j + 1]
+                    if float(nxt.close) < float(row.high) - 0.2 * atr_val:
+                        sweep_found = True
+                        sweep_high = float(row.high)
+                        sweep_bar_i = j
+                        break
+
+        if not sweep_found or sweep_high is None:
+            return None
+        if conf.close > conf.ema20:
             return None
 
-        pullback_bars = lookback.iloc[touch_idx:]
-        if len(pullback_bars) > MAX_PULLBACK_BARS:
-            return None
-
-        pullback_high = float(pullback_bars["high"].max())
-        atr_val = float(conf.atr)
-        stop = pullback_high + ATR_STOP_MULT * atr_val
+        stop = sweep_high + ATR_STOP_MULT * atr_val
         entry = float(conf.close)
         risk = stop - entry
-        if risk <= 0:
+        if risk <= 0 or risk / entry > 0.04:
             return None
         tp = entry - RR_TARGET * risk
+        bars = len(window) - (sweep_bar_i or 0)
 
         return {
             "side": "SHORT",
@@ -565,10 +649,12 @@ def find_pullback_signal(df_m15: pd.DataFrame, trend: int) -> dict | None:
             "stop": stop,
             "tp": tp,
             "risk": risk,
-            "pullback_extreme": pullback_high,
-            "bars": len(pullback_bars),
+            "pullback_extreme": sweep_high,
+            "sweep_level": sweep_high,
+            "bars": max(1, bars),
             "atr": atr_val,
             "ts": int(conf.ts),
+            "setup": "liquidity_sweep",
         }
 
 
@@ -869,6 +955,86 @@ def check_active_signal(ex):
         send_management_alert(act, health, price)
 
 
+# ----------------------------- график сигнала -----------------------------
+def render_signal_chart(df_m15: pd.DataFrame, sig: dict) -> str | None:
+    """
+    Рисует M15 график: свечи, EMA20/50, уровни entry/stop/tp, зона sweep.
+    Возвращает путь к PNG или None.
+    """
+    try:
+        n = min(48, len(df_m15))
+        d = df_m15.iloc[-n:].reset_index(drop=True)
+        base = sig["symbol"].split("/")[0]
+        side = sig["side"]
+
+        fig, ax = plt.subplots(figsize=(10, 5.2), dpi=120)
+        fig.patch.set_facecolor("#0e1117")
+        ax.set_facecolor("#0e1117")
+
+        # свечи
+        for i, r in d.iterrows():
+            o, h, l, c = float(r.open), float(r.high), float(r.low), float(r.close)
+            color = "#26a69a" if c >= o else "#ef5350"
+            ax.plot([i, i], [l, h], color=color, linewidth=1.0, solid_capstyle="round")
+            body_lo, body_hi = min(o, c), max(o, c)
+            if body_hi - body_lo < 1e-12:
+                body_hi = body_lo + (h - l) * 0.02 + 1e-12
+            ax.add_patch(
+                plt.Rectangle(
+                    (i - 0.3, body_lo),
+                    0.6,
+                    body_hi - body_lo,
+                    facecolor=color,
+                    edgecolor=color,
+                    linewidth=0,
+                )
+            )
+
+        x = range(len(d))
+        ax.plot(x, d["ema20"], color="#42a5f5", linewidth=1.2, label="EMA20", alpha=0.95)
+        ax.plot(x, d["ema50"], color="#ab47bc", linewidth=1.0, label="EMA50", alpha=0.85)
+
+        entry, stop, tp = sig["entry"], sig["stop"], sig["tp"]
+        sweep = sig.get("sweep_level") or sig.get("pullback_extreme")
+
+        ax.axhline(entry, color="#ffee58", linewidth=1.3, linestyle="--", label=f"Вход {entry:.6g}")
+        ax.axhline(stop, color="#ef5350", linewidth=1.3, linestyle="-", label=f"Стоп {stop:.6g}")
+        ax.axhline(tp, color="#66bb6a", linewidth=1.3, linestyle="-", label=f"TP 2R {tp:.6g}")
+        if sweep:
+            ax.axhline(sweep, color="#ffa726", linewidth=1.0, linestyle=":", alpha=0.9, label=f"Sweep {sweep:.6g}")
+
+        # подсветка зоны между entry и stop
+        ax.axhspan(min(entry, stop), max(entry, stop), color="#ef5350", alpha=0.08)
+        ax.axhspan(min(entry, tp), max(entry, tp), color="#66bb6a", alpha=0.07)
+
+        title_side = "LONG" if side == "LONG" else "SHORT"
+        ax.set_title(
+            f"{base}USDT  ·  {title_side}  ·  M15  ·  Liquidity Sweep",
+            color="white",
+            fontsize=12,
+            pad=10,
+        )
+        ax.tick_params(colors="#aaa", labelsize=8)
+        for spine in ax.spines.values():
+            spine.set_color("#333")
+        ax.legend(loc="upper left", fontsize=7, facecolor="#1a1d24", edgecolor="#333", labelcolor="white")
+        ax.grid(True, color="#222", linewidth=0.5)
+        ax.set_xlim(-1, len(d) + 1)
+
+        path = str(CHART_DIR / f"{base}_{side}_{sig['ts']}.png")
+        fig.tight_layout()
+        fig.savefig(path, facecolor=fig.get_facecolor(), edgecolor="none")
+        plt.close(fig)
+        return path
+    except Exception as e:
+        log("Ошибка графика:", e)
+        try:
+            plt.close("all")
+        except Exception:
+            pass
+        return None
+
+
 # ----------------------------- форматирование -----------------------------
 def fmt_signal(sig: dict) -> str:
     base = sig["symbol"].split("/")[0]
@@ -933,7 +1099,8 @@ def fmt_signal(sig: dict) -> str:
     return (
         f"{side_emoji}  {base}USDT   ·   {side_ru}\n"
         f"{'━' * 28}\n"
-        f"Тренд H1 → Откат → Подтверждение\n"
+        f"Тренд H1 → Снятие стопов → Подтверждение\n"
+        f"Сетап: Liquidity Sweep\n"
         f"День: {day_txt}\n"
         f"\n"
         f"🔬 Микроструктура\n"
@@ -1211,6 +1378,11 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         sig["tfi"] = ms["tfi"] if ms else None
         sig["micro_score"] = ms["score"] if ms else None
         sig["micro"] = ms
+        # график с уровнями для карточки
+        try:
+            sig["chart_path"] = render_signal_chart(df_m15, sig)
+        except Exception:
+            sig["chart_path"] = None
         found.append(sig)
 
     if errors and errors > len(symbols) * 0.4:
@@ -1254,7 +1426,7 @@ def scanner_loop():
         f"В игре: |Δ24ч| ≥ {MIN_CHANGE_PCT}% | ATR ≥ {MIN_ATR_PCT}%\n"
         f"День: лонг только если ≥ {LONG_MIN_DAY_PCT:+g}% | "
         f"шорт только если ≤ {SHORT_MAX_DAY_PCT:+g}%\n"
-        f"Вход: H1 → откат EMA20 M15 → подтверждение\n"
+        f"Вход: H1 тренд → снятие стопов (sweep) → подтверждение M15\n"
         f"Риск {RISK_PCT}% | 2R | 1 сделка\n"
         f"\n"
         f"Кнопки: Открыть / Пропустить / Закрыть\n"
@@ -1306,7 +1478,17 @@ def scanner_loop():
                     continue
                 seen_ts.add(key)
 
-                res = send_telegram(fmt_signal(s), reply_markup=signal_keyboard("pending"))
+                text = fmt_signal(s)
+                chart = s.get("chart_path")
+                base = s["symbol"].split("/")[0]
+                short_cap = (
+                    f"{'🟢' if s['side'] == 'LONG' else '🔴'} {base}USDT {s['side']}\n"
+                    f"Liquidity Sweep · вход {_fmt_price(s['entry'])}\n"
+                    f"Стоп {_fmt_price(s['stop'])} · TP {_fmt_price(s['tp'])}"
+                )
+                if chart and os.path.isfile(chart):
+                    send_telegram_photo(chart, short_cap)
+                res = send_telegram(text, reply_markup=signal_keyboard("pending"))
                 if res:
                     STATE["signals_sent"] += 1
                     mark_signal_pending(s)
