@@ -73,13 +73,18 @@ ACTIVE_HOURS = 18
 PRICE_CHECK_SEC = 90
 PENDING_TTL_SEC = 45 * 60   # сигнал без «Открыть» живёт 45 мин
 
-# Радар стоп-ликвидности (кластеры свинг-уровней)
-LIQ_ENABLED = os.getenv("LIQ_ENABLED", "1").strip() == "1"
-LIQ_MIN_TOUCHES = int(os.getenv("LIQ_MIN_TOUCHES", "3"))       # мин. касаний в кластере
-LIQ_APPROACH_ATR = float(os.getenv("LIQ_APPROACH_ATR", "1.2")) # цена в пределах N×ATR от зоны
-LIQ_CLUSTER_ATR = float(os.getenv("LIQ_CLUSTER_ATR", "0.35"))  # ширина кластера в ATR
-LIQ_COOLDOWN_HOURS = float(os.getenv("LIQ_COOLDOWN_HOURS", "6"))  # пауза по монете+стороне
+# Радар зон стопов (кластеры) — выключается LIQ_ENABLED=0
+LIQ_ENABLED = os.getenv("LIQ_ENABLED", "0").strip() == "1"
+LIQ_MIN_TOUCHES = int(os.getenv("LIQ_MIN_TOUCHES", "3"))
+LIQ_APPROACH_ATR = float(os.getenv("LIQ_APPROACH_ATR", "1.2"))
+LIQ_CLUSTER_ATR = float(os.getenv("LIQ_CLUSTER_ATR", "0.35"))
+LIQ_COOLDOWN_HOURS = float(os.getenv("LIQ_COOLDOWN_HOURS", "6"))
 LIQ_MAX_ALERTS_PER_SCAN = int(os.getenv("LIQ_MAX_ALERTS_PER_SCAN", "2"))
+
+# Ранний алерт «цена подходит» (до основного сигнала)
+EARLY_ENABLED = os.getenv("EARLY_ENABLED", "1").strip() == "1"
+EARLY_COOLDOWN_HOURS = float(os.getenv("EARLY_COOLDOWN_HOURS", "3"))
+EARLY_MAX_PER_SCAN = int(os.getenv("EARLY_MAX_PER_SCAN", "3"))
 
 # Order Book Imbalance (стакан)
 OBI_ENABLED = os.getenv("OBI_ENABLED", "1").strip() == "1"
@@ -90,8 +95,9 @@ OBI_SOFT = os.getenv("OBI_SOFT", "0").strip() == "1"        # 1 = только �
 
 # symbol -> day change % (обновляется с вселенной)
 DAY_CHANGE: dict[str, float] = {}
-# (symbol, side) -> last alert time для радара ликвидности
+# (symbol, side) -> last alert time
 LIQ_SEEN: dict[tuple, float] = {}
+EARLY_SEEN: dict[tuple, float] = {}
 
 STATE = {
     "started": time.time(),
@@ -656,6 +662,176 @@ def find_pullback_signal(df_m15: pd.DataFrame, trend: int) -> dict | None:
             "ts": int(conf.ts),
             "setup": "liquidity_sweep",
         }
+
+
+def find_early_approach(df_m15: pd.DataFrame, trend: int) -> dict | None:
+    """
+    Раннее предупреждение: тренд есть, цена подходит к EMA20 / зоне возможного sweep,
+    но полного подтверждения ещё нет.
+    """
+    if trend == 0 or len(df_m15) < 30:
+        return None
+    r = df_m15.iloc[-1]
+    prev = df_m15.iloc[-2]
+    atr_val = float(r.atr)
+    if atr_val <= 0:
+        return None
+    atr_pct = atr_val / float(r.close) * 100
+    if atr_pct < MIN_ATR_PCT * 0.8:
+        return None
+
+    price = float(r.close)
+    ema20 = float(r.ema20)
+    dist = abs(price - ema20)
+
+    # уже полный сигнал — early не нужен (его поймает find_pullback)
+    if trend == 1 and price > ema20 and price > float(prev.high) and float(r.low) <= ema20 * 1.002:
+        return None
+    if trend == -1 and price < ema20 and price < float(prev.low) and float(r.high) >= ema20 * 0.998:
+        return None
+
+    if trend == 1:
+        # цена над EMA50-ish трендом, подходит к EMA20 сверху или касается
+        if price < ema20 - 0.15 * atr_val:
+            return None  # уже глубоко под — не «подход»
+        if dist > 1.1 * atr_val:
+            return None  # ещё далеко
+        if float(r.ema20) < float(r.ema50):
+            return None
+        # намёк на давление вниз к зоне
+        recent_low = float(df_m15["low"].iloc[-6:].min())
+        return {
+            "side": "LONG",
+            "dir": 1,
+            "price": price,
+            "ema20": ema20,
+            "dist_atr": dist / atr_val,
+            "zone": recent_low,
+            "atr": atr_val,
+            "ts": int(r.ts),
+            "note": "цена подходит к EMA20 / зоне стопов снизу",
+        }
+
+    # SHORT
+    if price > ema20 + 0.15 * atr_val:
+        return None
+    if dist > 1.1 * atr_val:
+        return None
+    if float(r.ema20) > float(r.ema50):
+        return None
+    recent_high = float(df_m15["high"].iloc[-6:].max())
+    return {
+        "side": "SHORT",
+        "dir": -1,
+        "price": price,
+        "ema20": ema20,
+        "dist_atr": dist / atr_val,
+        "zone": recent_high,
+        "atr": atr_val,
+        "ts": int(r.ts),
+        "note": "цена подходит к EMA20 / зоне стопов сверху",
+    }
+
+
+def fmt_early_warning(symbol: str, early: dict, day_pct: float | None) -> str:
+    base = symbol.split("/")[0]
+    side = early["side"]
+    emoji = "👀🟢" if side == "LONG" else "👀🔴"
+    day_s = f"{day_pct:+.2f}%" if day_pct is not None else "н/д"
+    return (
+        f"{emoji}  ВНИМАНИЕ · ЦЕНА ПОДХОДИТ\n"
+        f"{'━' * 28}\n"
+        f"{base}USDT  ·  возможен {side}\n"
+        f"День: {day_s}\n"
+        f"\n"
+        f"• {early['note']}\n"
+        f"• Цена ≈ {_fmt_price(early['price'])}\n"
+        f"• EMA20 ≈ {_fmt_price(early['ema20'])}\n"
+        f"• До зоны: {early['dist_atr']:.2f} ATR\n"
+        f"• Ориентир зоны: {_fmt_price(early['zone'])}\n"
+        f"\n"
+        f"Это ещё НЕ вход. Ждите снятие ликвидности\n"
+        f"и основную карточку с кнопками Открыть/Пропустить.\n"
+        f"⚠️ Наблюдение, не сигнал."
+    )
+
+
+def render_early_chart(df_m15: pd.DataFrame, symbol: str, early: dict) -> str | None:
+    """График подхода: свечи, EMA, зона."""
+    try:
+        n = min(40, len(df_m15))
+        d = df_m15.iloc[-n:].reset_index(drop=True)
+        base = symbol.split("/")[0]
+        fig, ax = plt.subplots(figsize=(10, 4.8), dpi=120)
+        fig.patch.set_facecolor("#0e1117")
+        ax.set_facecolor("#0e1117")
+        for i, r in d.iterrows():
+            o, h, l, c = float(r.open), float(r.high), float(r.low), float(r.close)
+            color = "#26a69a" if c >= o else "#ef5350"
+            ax.plot([i, i], [l, h], color=color, linewidth=1.0)
+            lo, hi = min(o, c), max(o, c)
+            if hi - lo < 1e-12:
+                hi = lo + 1e-12
+            ax.add_patch(plt.Rectangle((i - 0.3, lo), 0.6, hi - lo, facecolor=color, edgecolor=color))
+        x = range(len(d))
+        ax.plot(x, d["ema20"], color="#42a5f5", linewidth=1.2, label="EMA20")
+        ax.plot(x, d["ema50"], color="#ab47bc", linewidth=1.0, label="EMA50")
+        ax.axhline(early["price"], color="#ffee58", linestyle="--", linewidth=1.2, label="Цена")
+        ax.axhline(early["ema20"], color="#42a5f5", linestyle=":", linewidth=1.0)
+        ax.axhline(early["zone"], color="#ffa726", linestyle="-", linewidth=1.1, label="Зона")
+        ax.set_title(f"{base}USDT · ПОДХОД · {early['side']}", color="white", fontsize=12)
+        ax.tick_params(colors="#aaa", labelsize=8)
+        for sp in ax.spines.values():
+            sp.set_color("#333")
+        ax.legend(loc="upper left", fontsize=7, facecolor="#1a1d24", labelcolor="white", edgecolor="#333")
+        ax.grid(True, color="#222", linewidth=0.5)
+        path = str(CHART_DIR / f"early_{base}_{early['side']}_{early['ts']}.png")
+        fig.tight_layout()
+        fig.savefig(path, facecolor=fig.get_facecolor())
+        plt.close(fig)
+        return path
+    except Exception as e:
+        log("early chart:", e)
+        try:
+            plt.close("all")
+        except Exception:
+            pass
+        return None
+
+
+def scan_early_warnings(ex, symbols: list[str]) -> list[tuple]:
+    """Ищет подходы до основного сигнала. Не блокирует pending/active."""
+    if not EARLY_ENABLED:
+        return []
+    now = time.time()
+    out = []
+    for symbol in symbols:
+        key_check = None
+        try:
+            df_h1 = fetch_df(ex, symbol, "1h", limit=80)
+            df_m15 = fetch_df(ex, symbol, "15m", limit=80)
+        except Exception:
+            continue
+        trend = h1_trend(df_h1)
+        if trend == 0:
+            continue
+        day_pct = DAY_CHANGE.get(symbol)
+        if not day_bias_ok(trend, day_pct):
+            continue
+        # если уже полный сетап — early не шлём
+        if find_pullback_signal(df_m15, trend) is not None:
+            continue
+        early = find_early_approach(df_m15, trend)
+        if not early:
+            continue
+        key = (symbol, early["side"])
+        if now - EARLY_SEEN.get(key, 0) < EARLY_COOLDOWN_HOURS * 3600:
+            continue
+        early["day_pct"] = day_pct
+        early["chart_path"] = render_early_chart(df_m15, symbol, early)
+        out.append((symbol, early))
+    out.sort(key=lambda x: x[1]["dist_atr"])
+    return out[:EARLY_MAX_PER_SCAN]
 
 
 def position_size(entry: float, stop: float) -> float:
@@ -1430,9 +1606,9 @@ def scanner_loop():
         f"Риск {RISK_PCT}% | 2R | 1 сделка\n"
         f"\n"
         f"Кнопки: Открыть / Пропустить / Закрыть\n"
-        f"Радар стопов: {'ВКЛ' if LIQ_ENABLED else 'выкл'} | "
-        f"OBI стакан: {'ВКЛ' if OBI_ENABLED else 'выкл'}"
-        f"{' (soft)' if OBI_SOFT else ''}\n"
+        f"Ранние алерты: {'ВКЛ' if EARLY_ENABLED else 'выкл'} | "
+        f"Зоны стопов: {'ВКЛ' if LIQ_ENABLED else 'выкл'} | "
+        f"OBI: {'ВКЛ' if OBI_ENABLED else 'выкл'}\n"
         f"\n"
         f"/status /reset /help"
     )
@@ -1494,8 +1670,24 @@ def scanner_loop():
                     mark_signal_pending(s)
                     log(f"Сигнал отправлен (ждёт кнопку): {s['symbol']} {s['side']}")
 
-            # --- радар стоп-ликвидности (кластеры структуры) ---
-            if LIQ_ENABLED and STATE["scans"] % 2 == 0:  # каждый 2-й скан, меньше нагрузки
+            # --- ранние алерты: цена подходит (с графиком) ---
+            if EARLY_ENABLED and not is_signal_active():
+                try:
+                    for sym, early in scan_early_warnings(ex, symbols):
+                        text = fmt_early_warning(sym, early, early.get("day_pct"))
+                        chart = early.get("chart_path")
+                        base = sym.split("/")[0]
+                        cap = f"👀 {base}USDT · цена подходит · {early['side']}"
+                        if chart and os.path.isfile(chart):
+                            send_telegram_photo(chart, cap)
+                        if send_telegram(text):
+                            EARLY_SEEN[(sym, early["side"])] = time.time()
+                            log(f"Early: {sym} {early['side']} dist={early['dist_atr']:.2f}ATR")
+                except Exception as e:
+                    log("Ошибка early-алертов:", e)
+
+            # --- радар зон стопов (выключается LIQ_ENABLED=0) ---
+            if LIQ_ENABLED and STATE["scans"] % 2 == 0:
                 try:
                     liq = scan_liquidity(ex, symbols)
                     for sym, z in liq:
@@ -1550,19 +1742,16 @@ HELP_TEXT = (
     "/reset  — снять сделку / pending\n"
     "/help   — справка\n\n"
     "Вход:\n"
-    "• До 300 активных пар (объём + движение)\n"
-    "• Лонг только если день ≥ 0% (не слив)\n"
-    "• Шорт только если день ≤ 0%\n"
-    "• H1 тренд → откат EMA20 M15 → подтверждение\n"
+    "• 👀 Сначала: «цена подходит» + график\n"
+    "• Затем: основной сигнал (liquidity sweep) + кнопки\n"
+    "• Лонг только если день ≥ 0% | шорт если день ≤ 0%\n"
     "• Стоп ±0.15×ATR | Цель 2R | Риск 0.25%\n\n"
-    "Кнопки:\n"
-    "• ✅ Открыть — сопровождение TP/SL/опасность\n"
-    "• ⏭ Пропустить — ищем дальше\n"
-    "• 🛑 Закрыть — снять открытую сделку\n\n"
-    "Радар стопов:\n"
-    "• Кластеры свинг-хай/лоу на H1 (≥3 касаний)\n"
-    "• Алерт, когда цена подходит к зоне\n"
-    "• Это наблюдение, не сигнал входа"
+    "Кнопки (только на основном сигнале):\n"
+    "• ✅ Открыть · ⏭ Пропустить · 🛑 Закрыть\n\n"
+    "Переменные:\n"
+    "• EARLY_ENABLED=1/0 — ранние алерты\n"
+    "• LIQ_ENABLED=0/1 — зоны стопов (кластеры), по умолчанию выкл\n"
+    "• OBI_ENABLED=1/0 — фильтр стакана"
 )
 
 
