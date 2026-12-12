@@ -103,6 +103,18 @@ OBI_MIN_LONG = float(os.getenv("OBI_MIN_LONG", "0.12"))     # лонг: биды
 OBI_MAX_SHORT = float(os.getenv("OBI_MAX_SHORT", "-0.12"))  # шорт: аски сильнее
 OBI_SOFT = os.getenv("OBI_SOFT", "0").strip() == "1"        # 1 = только в карточку
 
+# Funding + Open Interest filter (crowding)
+FUNDING_OI_ENABLED = os.getenv("FUNDING_OI_ENABLED", "1").strip() == "1"
+FUNDING_MAX_ABS = float(os.getenv("FUNDING_MAX_ABS", "0.0008"))   # ~0.08% — не входить в перегрев
+OI_DELTA_MIN_PCT = float(os.getenv("OI_DELTA_MIN_PCT", "-2.0"))  # OI не должен сильно падать
+OI_DELTA_LOOKBACK = int(os.getenv("OI_DELTA_LOOKBACK", "3"))      # последние N часовых свечей
+
+# Hard Taker / CVD gate
+TAKER_GATE_ENABLED = os.getenv("TAKER_GATE_ENABLED", "1").strip() == "1"
+TAKER_MIN_LONG = float(os.getenv("TAKER_MIN_LONG", "0.52"))       # доля taker-buy для лонга
+TAKER_MAX_SHORT = float(os.getenv("TAKER_MAX_SHORT", "0.48"))     # для шорта
+TAKER_LOOKBACK_MIN = int(os.getenv("TAKER_LOOKBACK_MIN", "30"))   # минут истории сделок
+
 # L2 Execution Engine — стакан перед ордером
 L2_ENABLED = os.getenv("L2_ENABLED", "1").strip() == "1"
 L2_MAX_SPREAD_BPS = float(os.getenv("L2_MAX_SPREAD_BPS", "8"))
@@ -1684,6 +1696,7 @@ def save_journal():
                 "history": TRADE_HISTORY[-200:],
                 "daily_pnl_r": STATE.get("daily_pnl_r"),
                 "closed_today": STATE.get("closed_today"),
+                "active_signal": STATE.get("active_signal"),
             }, f, ensure_ascii=False, indent=2)
     except Exception as e:
         log("save_journal:", e)
@@ -1701,6 +1714,15 @@ def load_journal():
         if isinstance(hist, list):
             TRADE_HISTORY = hist[-200:]
             log(f"Журнал загружен: {len(TRADE_HISTORY)} сделок")
+        # восстанавливаем дневной лимит
+        if "daily_pnl_r" in data:
+            STATE["daily_pnl_r"] = float(data["daily_pnl_r"])
+        if "closed_today" in data:
+            STATE["closed_today"] = int(data["closed_today"])
+        # активная позиция (если была)
+        if data.get("active_signal"):
+            STATE["active_signal"] = data["active_signal"]
+            log(f"Восстановлена активная позиция: {STATE['active_signal'].get('symbol')}")
     except Exception as e:
         log("load_journal:", e)
 
@@ -1927,7 +1949,20 @@ def open_exchange_trade(sig: dict) -> dict:
         if not order:
             return {"ok": False, "msg": "Ордер не создан после L2"}
 
-        sltp = ensure_sl_tp(ex, symbol, amount, sig["dir"], float(sig["stop"]), float(sig["tp"]))
+        sl_ok, sltp = ensure_sl_tp(ex, symbol, amount, sig["dir"], float(sig["stop"]), float(sig["tp"]))
+
+        # Если SL не встал — экстренно закрываем
+        if not sl_ok:
+            log(f"SL failed {symbol}, emergency close")
+            try:
+                close_side = "sell" if side == "buy" else "buy"
+                ex.create_order(
+                    symbol, "market", close_side, amount, None,
+                    {"category": "linear", "positionIdx": 0, "reduceOnly": True},
+                )
+            except Exception as e:
+                log("emergency close:", str(e)[:100])
+            return {"ok": False, "msg": f"SL не встал. Позиция закрыта. {sltp}"}
 
         oid = order.get("id") or (order.get("info") or {}).get("orderId")
         mode = "DEMO" if BYBIT_DEMO else "LIVE"
@@ -2076,17 +2111,8 @@ def close_exchange_trade(act: dict) -> dict:
         errors.append(str(e2)[:120])
         log("close_position:", str(e2)[:160])
 
-    # 3) market без reduceOnly (на demo иногда так)
-    try:
-        order = ex.create_order(
-            close_sym, "market", side, float(amount), None,
-            {"category": "linear", "positionIdx": 0},
-        )
-        oid = order.get("id") if order else None
-        return {"ok": True, "msg": f"Биржа: market close {amount} {close_sym}", "order_id": oid}
-    except Exception as e3:
-        errors.append(str(e3)[:120])
-        return {"ok": False, "msg": _bybit_err_hint(" | ".join(errors))}
+    # Опасный fallback без reduceOnly убран — он мог открыть обратную позицию
+    return {"ok": False, "msg": _bybit_err_hint(" | ".join(errors))}
 
 
 def mark_signal_active(sig: dict):
@@ -2142,24 +2168,23 @@ def close_active_signal(reason: str, pnl_r: float, price: float, skip_exchange: 
         else:
             exch_line = f"\nℹ️ Биржа: {cres.get('msg')}"
 
-    STATE["daily_pnl_r"] += pnl_r
-    STATE["closed_today"] += 1
-    STATE["active_signal"] = None
-
-    # фактический R по цене выхода, если есть risk
-    risk = abs(float(act.get("risk") or 0)) or abs(float(act["entry"]) - float(act["stop"]))
+    # Сначала считаем реальный R, потом обновляем дневной лимит
+    risk = abs(float(act.get("risk") or 0)) or abs(float(act["entry"]) - float(act.get("stop_initial") or act["stop"]))
     if risk > 0 and price:
         if act.get("dir") == 1:
             real_r = (float(price) - float(act["entry"])) / risk
         else:
             real_r = (float(act["entry"]) - float(price)) / risk
-        # для стопа/цели оставляем плановые ±1/±2 если близко
         if reason == "стоп":
             pnl_r = -1.0
         elif "цель" in reason:
             pnl_r = float(RR_TARGET)
         else:
             pnl_r = round(real_r, 2)
+
+    STATE["daily_pnl_r"] += pnl_r
+    STATE["closed_today"] += 1
+    STATE["active_signal"] = None
 
     TRADE_HISTORY.append({
         "symbol": act["symbol"],
@@ -2702,6 +2727,7 @@ def fmt_signal(sig: dict) -> str:
         f"\n"
         f"🔬 Микроструктура\n"
         f"{micro_txt}\n"
+        f"Funding: {sig.get('funding') or 'н/д'} | ΔOI: {sig.get('oi_delta') or 'н/д'}% | Taker: {sig.get('taker_ratio') or 'н/д'}\n"
         f"\n"
         f"📐  Логика входа\n"
         f"• {trend_txt}\n"
@@ -3040,7 +3066,11 @@ def run_backtest(ex, symbol: str, params: dict | None = None) -> dict:
             i += 1
             continue
 
-        entry = float(sig["entry"])
+        # Вход на открытии следующей свечи (как в правилах)
+        if i + 1 >= len(df_m15):
+            i += 1
+            continue
+        entry = float(df_m15["open"].iloc[i + 1])
         stop = float(sig["stop"])
         risk = abs(entry - stop)
         if risk <= 0:
@@ -3150,6 +3180,81 @@ def fmt_backtest(res: dict) -> str:
     return "\n".join(lines)
 
 
+
+def get_funding_and_oi(ex, symbol: str) -> dict | None:
+    """Funding rate + грубая оценка ΔOI. Возвращает None при ошибке."""
+    try:
+        # funding
+        fr = ex.fetch_funding_rate(symbol)
+        rate = float(fr.get("fundingRate") or fr.get("funding_rate") or 0)
+        # OI history (если есть)
+        oi_delta = 0.0
+        try:
+            if hasattr(ex, "fetch_open_interest_history"):
+                hist = ex.fetch_open_interest_history(symbol, "1h", limit=OI_DELTA_LOOKBACK + 1)
+                if hist and len(hist) >= 2:
+                    old = float(hist[0].get("openInterest") or hist[0].get("openInterestAmount") or 0)
+                    new = float(hist[-1].get("openInterest") or hist[-1].get("openInterestAmount") or 0)
+                    if old > 0:
+                        oi_delta = (new - old) / old * 100.0
+        except Exception:
+            pass
+        return {"funding": rate, "oi_delta_pct": oi_delta}
+    except Exception as e:
+        log(f"funding/oi {symbol}: {str(e)[:80]}")
+        return None
+
+
+def funding_oi_allows(side_dir: int, data: dict | None) -> bool:
+    if not FUNDING_OI_ENABLED or not data:
+        return True
+    fr = float(data.get("funding") or 0)
+    oi_d = float(data.get("oi_delta_pct") or 0)
+    # перегретый funding против нас
+    if side_dir == 1 and fr > FUNDING_MAX_ABS:
+        return False
+    if side_dir == -1 and fr < -FUNDING_MAX_ABS:
+        return False
+    # сильное падение OI — не новые деньги
+    if oi_d < OI_DELTA_MIN_PCT:
+        return False
+    return True
+
+
+def get_taker_ratio(ex, symbol: str, minutes: int = 30) -> float | None:
+    """Доля taker-buy volume за последние N минут. 0.5 = нейтрально."""
+    try:
+        since = int((time.time() - minutes * 60) * 1000)
+        trades = ex.fetch_trades(symbol, since=since, limit=500)
+        if not trades:
+            return None
+        buy_vol = sell_vol = 0.0
+        for t in trades:
+            vol = float(t.get("amount") or 0) * float(t.get("price") or 0)
+            side = (t.get("side") or "").lower()
+            if side == "buy":
+                buy_vol += vol
+            elif side == "sell":
+                sell_vol += vol
+        total = buy_vol + sell_vol
+        if total <= 0:
+            return None
+        return buy_vol / total
+    except Exception as e:
+        log(f"taker {symbol}: {str(e)[:80]}")
+        return None
+
+
+def taker_allows(side_dir: int, ratio: float | None) -> bool:
+    if not TAKER_GATE_ENABLED or ratio is None:
+        return True
+    if side_dir == 1:
+        return ratio >= TAKER_MIN_LONG
+    if side_dir == -1:
+        return ratio <= TAKER_MAX_SHORT
+    return True
+
+
 def scan_once(ex, symbols: list[str]) -> list[dict]:
     reset_daily_if_needed()
 
@@ -3205,6 +3310,18 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         if funding_blocked_now():
             continue
 
+        # Funding rate + ΔOI
+        foi = get_funding_and_oi(ex, symbol) if FUNDING_OI_ENABLED else None
+        if not funding_oi_allows(trend, foi):
+            skipped_obi += 1
+            continue
+
+        # Hard taker / CVD gate
+        taker_r = get_taker_ratio(ex, symbol, TAKER_LOOKBACK_MIN) if TAKER_GATE_ENABLED else None
+        if not taker_allows(trend, taker_r):
+            skipped_obi += 1
+            continue
+
         sig = find_pullback_signal(df_m15, trend)
         if sig is None:
             continue
@@ -3245,6 +3362,9 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         sig["micro_score"] = ms["score"] if ms else None
         sig["micro"] = ms
         sig["smc"] = smc
+        sig["funding"] = foi["funding"] if foi else None
+        sig["oi_delta"] = foi["oi_delta_pct"] if foi else None
+        sig["taker_ratio"] = taker_r
         # график с уровнями для карточки
         try:
             sig["chart_path"] = render_signal_chart(df_m15, sig)
