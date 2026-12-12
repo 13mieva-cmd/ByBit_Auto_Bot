@@ -200,6 +200,21 @@ WHALE_WALLETS = [
     "0x45d26f2819b2c4d0b0c0c0c0c0c0c0c0c0c0c0c0",
 ]
 WHALE_MIN_SIZE_USD = float(os.getenv("WHALE_MIN_SIZE_USD", "500000"))
+
+# Liquidation magnet
+LIQ_MAGNET = os.getenv("LIQ_MAGNET", "1").strip() == "1"
+LIQ_MAGNET_DIST_ATR = float(os.getenv("LIQ_MAGNET_DIST_ATR", "1.2"))  # если кластер ближе — осторожно
+
+# Spot vs Perps CVD
+SPOT_CVD_FILTER = os.getenv("SPOT_CVD_FILTER", "1").strip() == "1"
+
+# Time of day
+TOD_FILTER = os.getenv("TOD_FILTER", "1").strip() == "1"
+TOD_BOOST_HOUR = int(os.getenv("TOD_BOOST_HOUR", "15"))  # UTC, US open window
+TOD_BOOST_WINDOW = int(os.getenv("TOD_BOOST_WINDOW", "2"))  # ± часов
+
+# OI delta stricter
+OI_DELTA_STRICT = os.getenv("OI_DELTA_STRICT", "1").strip() == "1"
 FUNDING_FILTER = os.getenv("FUNDING_FILTER", "1").strip() == "1"
 FUNDING_BLOCK_MIN = int(os.getenv("FUNDING_BLOCK_MIN", "10"))  # ±минут вокруг :00 UTC 8h
 SYNC_POSITION = os.getenv("SYNC_POSITION", "1").strip() == "1"
@@ -3257,7 +3272,10 @@ def funding_oi_allows(side_dir: int, data: dict | None) -> bool:
     if side_dir == -1 and fr < -FUNDING_MAX_ABS:
         return False
     # сильное падение OI — не новые деньги
-    if oi_d < OI_DELTA_MIN_PCT:
+    min_oi = OI_DELTA_MIN_PCT
+    if OI_DELTA_STRICT:
+        min_oi = max(min_oi, -0.5)  # жёстче
+    if oi_d < min_oi:
         return False
     return True
 
@@ -3405,6 +3423,87 @@ def learn_allows(symbol: str, global_stats: dict) -> tuple[bool, str]:
 
 
 
+
+def get_liq_magnet_bias(ex, symbol: str, price: float, atr: float) -> int:
+    """
+    Грубая оценка: если рядом много недавних ликвидаций в одну сторону —
+    возвращает 1 (магнит вверх) / -1 (вниз) / 0.
+    """
+    if not LIQ_MAGNET or atr <= 0:
+        return 0
+    try:
+        # Bybit public liquidations если доступны
+        if hasattr(ex, "fetch_liquidations"):
+            liqs = ex.fetch_liquidations(symbol, limit=50)
+            up = down = 0
+            for l in liqs or []:
+                lp = float(l.get("price") or 0)
+                if abs(lp - price) / atr > LIQ_MAGNET_DIST_ATR:
+                    continue
+                side = (l.get("side") or "").lower()
+                if side == "sell":  # long liq
+                    down += 1
+                elif side == "buy":
+                    up += 1
+            if up > down * 1.8:
+                return 1
+            if down > up * 1.8:
+                return -1
+    except Exception:
+        pass
+    return 0
+
+
+def spot_vs_perps_ok(ex, symbol: str, side_dir: int) -> bool:
+    """
+    Для BTC/ETH: если перпы сильно в одну сторону, а спот нет — не chase.
+    Возвращает True если ок входить.
+    """
+    if not SPOT_CVD_FILTER:
+        return True
+    base = symbol.split("/")[0].upper()
+    if base not in ("BTC", "ETH"):
+        return True
+    try:
+        # упрощённо: сравниваем последние сделки perp vs spot
+        perp_trades = ex.fetch_trades(symbol, limit=100)
+        spot_sym = f"{base}/USDT"
+        try:
+            spot_trades = ex.fetch_trades(spot_sym, limit=100)
+        except Exception:
+            return True
+        def bias(trades):
+            b = s = 0
+            for t in trades or []:
+                side = (t.get("side") or "").lower()
+                if side == "buy":
+                    b += 1
+                elif side == "sell":
+                    s += 1
+            return b - s
+        pb = bias(perp_trades)
+        sb = bias(spot_trades)
+        # перпы сильно вверх, спот нет — не лонговать
+        if side_dir == 1 and pb > 15 and sb < 5:
+            return False
+        if side_dir == -1 and pb < -15 and sb > -5:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def tod_quality_boost() -> float:
+    """Возвращает бонус к качеству в окне US open."""
+    if not TOD_FILTER:
+        return 0.0
+    from datetime import datetime, timezone
+    h = datetime.now(timezone.utc).hour
+    if abs(h - TOD_BOOST_HOUR) <= TOD_BOOST_WINDOW or abs(h - TOD_BOOST_HOUR) >= 24 - TOD_BOOST_WINDOW:
+        return 0.5
+    return 0.0
+
+
 def get_whale_bias(symbol_base: str) -> dict:
     """
     Смотрит позиции топ-кошельков Hyperliquid по монете.
@@ -3550,6 +3649,24 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
                 skipped_obi += 1
                 continue
             sig["whale_bias"] = wb
+
+        # Liquidation magnet
+        if LIQ_MAGNET:
+            last = float(df_m15["close"].iloc[-1])
+            atr_v = float(df_m15["atr"].iloc[-1] or 0)
+            lb = get_liq_magnet_bias(ex, symbol, last, atr_v)
+            if lb != 0 and lb != trend:
+                skipped_obi += 1
+                continue
+            sig["liq_bias"] = lb
+
+        # Spot vs Perps
+        if not spot_vs_perps_ok(ex, symbol, trend):
+            skipped_obi += 1
+            continue
+
+        # Time-of-day quality boost
+        sig["tod_boost"] = tod_quality_boost()
         if sig is None:
             continue
 
