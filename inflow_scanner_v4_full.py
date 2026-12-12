@@ -103,6 +103,25 @@ OBI_MIN_LONG = float(os.getenv("OBI_MIN_LONG", "0.12"))     # лонг: биды
 OBI_MAX_SHORT = float(os.getenv("OBI_MAX_SHORT", "-0.12"))  # шорт: аски сильнее
 OBI_SOFT = os.getenv("OBI_SOFT", "0").strip() == "1"        # 1 = только в карточку
 
+# L2 Execution Engine — стакан перед ордером
+L2_ENABLED = os.getenv("L2_ENABLED", "1").strip() == "1"
+L2_MAX_SPREAD_BPS = float(os.getenv("L2_MAX_SPREAD_BPS", "8"))
+L2_MIN_DEPTH_USDT = float(os.getenv("L2_MIN_DEPTH_USDT", "5000"))
+L2_MAX_WALL_MULT = float(os.getenv("L2_MAX_WALL_MULT", "4.0"))
+L2_MIN_OBI = float(os.getenv("L2_MIN_OBI", "0.05"))
+L2_USE_LIMIT = os.getenv("L2_USE_LIMIT", "1").strip() == "1"
+L2_LIMIT_OFFSET_BPS = float(os.getenv("L2_LIMIT_OFFSET_BPS", "1.5"))
+L2_LIMIT_TIMEOUT_SEC = float(os.getenv("L2_LIMIT_TIMEOUT_SEC", "12"))
+
+# Market structure / SMC-слой
+SMC_ENABLED = os.getenv("SMC_ENABLED", "1").strip() == "1"
+SMC_SWING_LEFT = int(os.getenv("SMC_SWING_LEFT", "5"))      # окно свинга влево
+SMC_SWING_RIGHT = int(os.getenv("SMC_SWING_RIGHT", "5"))    # вправо (длиннее «3 свечи»)
+SMC_REQUIRE_BOS = os.getenv("SMC_REQUIRE_BOS", "1").strip() == "1"
+SMC_REQUIRE_ZONE = os.getenv("SMC_REQUIRE_ZONE", "1").strip() == "1"  # OB или FVG или OTE
+SMC_OTE_LO = float(os.getenv("SMC_OTE_LO", "0.62"))
+SMC_OTE_HI = float(os.getenv("SMC_OTE_HI", "0.79"))
+
 # Bybit Demo / исполнение (можно переключать кнопками в Telegram)
 BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()
 BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
@@ -222,14 +241,14 @@ def signal_keyboard(kind: str = "pending") -> dict:
 
 
 def main_menu_keyboard() -> dict:
-    """Постоянные кнопки управления ботом (как на скрине)."""
+    """Постоянные кнопки управления ботом."""
     return {
         "keyboard": [
-            [{"text": "Статус"}, {"text": "Помощь"}],
+            [{"text": "Статус"}, {"text": "Статистика"}],
             [{"text": "Мои сделки"}, {"text": "Я вышел"}],
             [{"text": "Подключить авто-торговлю"}, {"text": "Отключить авто-торговлю"}],
             [{"text": "Включить live trading"}, {"text": "Выключить live trading"}],
-            [{"text": "Сброс"}],
+            [{"text": "Помощь"}, {"text": "Сброс"}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -561,6 +580,299 @@ def h1_trend(df_h1: pd.DataFrame) -> int:
     if r.close < r.ema200 and r.ema50 < ema50_5ago:
         return -1
     return 0
+
+
+# ----------------------------- Market Structure / SMC -----------------------------
+def find_swings(df: pd.DataFrame, left: int = 5, right: int = 5) -> tuple[list, list]:
+    """
+    Свинги с окном left/right (не 3 свечи).
+    swing high: high[i] == max(high[i-left : i+right+1])
+    """
+    highs, lows = [], []
+    n = len(df)
+    if n < left + right + 3:
+        return highs, lows
+    for i in range(left, n - right):
+        h = float(df["high"].iloc[i])
+        l = float(df["low"].iloc[i])
+        window_h = df["high"].iloc[i - left: i + right + 1]
+        window_l = df["low"].iloc[i - left: i + right + 1]
+        if h >= float(window_h.max()) and h > float(df["high"].iloc[i - 1]) and h >= float(df["high"].iloc[i + 1]):
+            highs.append({"i": i, "price": h, "ts": int(df["ts"].iloc[i]) if "ts" in df.columns else i})
+        if l <= float(window_l.min()) and l < float(df["low"].iloc[i - 1]) and l <= float(df["low"].iloc[i + 1]):
+            lows.append({"i": i, "price": l, "ts": int(df["ts"].iloc[i]) if "ts" in df.columns else i})
+    return highs, lows
+
+
+def detect_bos_choch(df: pd.DataFrame, swings_h: list, swings_l: list) -> dict:
+    """
+    Упрощённая структура:
+      bias +1/−1 по последовательности HH-HL / LH-LL
+      BOS — закрытие за последний swing в сторону bias
+      CHoCH — закрытие за swing против bias (смена характера)
+    """
+    out = {
+        "bias": 0,
+        "last_event": None,  # BOS / CHoCH
+        "event_dir": 0,
+        "level": None,
+        "swing_high": swings_h[-1]["price"] if swings_h else None,
+        "swing_low": swings_l[-1]["price"] if swings_l else None,
+    }
+    if len(swings_h) < 2 or len(swings_l) < 2:
+        return out
+
+    # bias по последним свингам
+    sh1, sh2 = swings_h[-2], swings_h[-1]
+    sl1, sl2 = swings_l[-2], swings_l[-1]
+    bullish = sh2["price"] > sh1["price"] and sl2["price"] > sl1["price"]
+    bearish = sh2["price"] < sh1["price"] and sl2["price"] < sl1["price"]
+    if bullish:
+        out["bias"] = 1
+    elif bearish:
+        out["bias"] = -1
+    else:
+        # смешанно — по последнему импульсу close vs mid swings
+        mid = (sh2["price"] + sl2["price"]) / 2
+        out["bias"] = 1 if float(df["close"].iloc[-1]) > mid else -1
+
+    # события на последних закрытых свечах
+    look = min(8, len(df) - 1)
+    for j in range(len(df) - look, len(df)):
+        c = float(df["close"].iloc[j])
+        # bullish break of last swing high
+        if swings_h and c > swings_h[-1]["price"]:
+            if out["bias"] >= 0:
+                out["last_event"] = "BOS"
+                out["event_dir"] = 1
+            else:
+                out["last_event"] = "CHoCH"
+                out["event_dir"] = 1
+            out["level"] = swings_h[-1]["price"]
+            out["bias"] = 1
+        # bearish break of last swing low
+        if swings_l and c < swings_l[-1]["price"]:
+            if out["bias"] <= 0:
+                out["last_event"] = "BOS"
+                out["event_dir"] = -1
+            else:
+                out["last_event"] = "CHoCH"
+                out["event_dir"] = -1
+            out["level"] = swings_l[-1]["price"]
+            out["bias"] = -1
+    return out
+
+
+def find_order_blocks(df: pd.DataFrame, direction: int, lookback: int = 40) -> list:
+    """
+    Order Block: последняя противоположная свеча перед импульсом ≥ 1.2 ATR.
+    direction +1 → bullish OB (медвежья свеча перед ростом)
+    """
+    if len(df) < 15:
+        return []
+    d = df.iloc[-lookback:].reset_index(drop=True)
+    blocks = []
+    for i in range(2, len(d) - 2):
+        atr_i = float(d["atr"].iloc[i]) if "atr" in d.columns else 0
+        if atr_i <= 0:
+            continue
+        body = abs(float(d["close"].iloc[i]) - float(d["open"].iloc[i]))
+        # импульс после свечи
+        move = float(d["close"].iloc[i + 2]) - float(d["close"].iloc[i])
+        if direction == 1:
+            # медвежья свеча + сильный рост после
+            if float(d["close"].iloc[i]) < float(d["open"].iloc[i]) and move >= 1.2 * atr_i:
+                blocks.append({
+                    "side": "bullish",
+                    "top": float(d["high"].iloc[i]),
+                    "bottom": float(d["low"].iloc[i]),
+                    "mid": (float(d["high"].iloc[i]) + float(d["low"].iloc[i])) / 2,
+                    "i": i,
+                })
+        else:
+            if float(d["close"].iloc[i]) > float(d["open"].iloc[i]) and move <= -1.2 * atr_i:
+                blocks.append({
+                    "side": "bearish",
+                    "top": float(d["high"].iloc[i]),
+                    "bottom": float(d["low"].iloc[i]),
+                    "mid": (float(d["high"].iloc[i]) + float(d["low"].iloc[i])) / 2,
+                    "i": i,
+                })
+    return blocks[-5:]  # последние
+
+
+def find_fvgs(df: pd.DataFrame, lookback: int = 40) -> list:
+    """Fair Value Gap / ценовой разрыв: gap между high[i-2] и low[i] (bull) и наоборот."""
+    if len(df) < 10:
+        return []
+    d = df.iloc[-lookback:].reset_index(drop=True)
+    gaps = []
+    for i in range(2, len(d)):
+        # bullish FVG: low[i] > high[i-2]
+        hi_prev = float(d["high"].iloc[i - 2])
+        lo = float(d["low"].iloc[i])
+        if lo > hi_prev:
+            gaps.append({
+                "side": "bullish",
+                "top": lo,
+                "bottom": hi_prev,
+                "mid": (lo + hi_prev) / 2,
+                "i": i,
+            })
+        # bearish FVG: high[i] < low[i-2]
+        lo_prev = float(d["low"].iloc[i - 2])
+        hi = float(d["high"].iloc[i])
+        if hi < lo_prev:
+            gaps.append({
+                "side": "bearish",
+                "top": lo_prev,
+                "bottom": hi,
+                "mid": (lo_prev + hi) / 2,
+                "i": i,
+            })
+    return gaps[-8:]
+
+
+def calc_ote_zone(impulse_low: float, impulse_high: float, direction: int) -> dict | None:
+    """OTE 62–79% откат от импульса."""
+    if impulse_high <= impulse_low:
+        return None
+    rng = impulse_high - impulse_low
+    if direction == 1:
+        # лонг: откат вниз в зону
+        return {
+            "side": "bullish",
+            "top": impulse_high - SMC_OTE_LO * rng,
+            "bottom": impulse_high - SMC_OTE_HI * rng,
+        }
+    return {
+        "side": "bearish",
+        "top": impulse_low + SMC_OTE_HI * rng,
+        "bottom": impulse_low + SMC_OTE_LO * rng,
+    }
+
+
+def price_in_zone(price: float, zone: dict, pad: float = 0.0) -> bool:
+    if not zone:
+        return False
+    lo = min(zone["bottom"], zone["top"]) - pad
+    hi = max(zone["bottom"], zone["top"]) + pad
+    return lo <= price <= hi
+
+
+def analyze_smc(df: pd.DataFrame) -> dict:
+    """Полный SMC-снимок по ТФ (обычно H1 или M15)."""
+    empty = {
+        "bias": 0, "last_event": None, "event_dir": 0,
+        "bos_ok_long": False, "bos_ok_short": False,
+        "obs": [], "fvgs": [], "ote": None,
+        "swing_high": None, "swing_low": None,
+        "near_ob": False, "near_fvg": False, "near_ote": False,
+        "zone_ok_long": False, "zone_ok_short": False,
+        "summary": "smc: off",
+    }
+    if not SMC_ENABLED or len(df) < SMC_SWING_LEFT + SMC_SWING_RIGHT + 20:
+        return empty
+
+    sh, sl = find_swings(df, SMC_SWING_LEFT, SMC_SWING_RIGHT)
+    st = detect_bos_choch(df, sh, sl)
+    price = float(df["close"].iloc[-1])
+    atr = float(df["atr"].iloc[-1]) if "atr" in df.columns else price * 0.01
+
+    obs_b = find_order_blocks(df, 1)
+    obs_s = find_order_blocks(df, -1)
+    fvgs = find_fvgs(df)
+
+    ote = None
+    if sh and sl:
+        # импульс = последний swing low → high (bull) или high → low (bear)
+        if st["bias"] >= 0 and sl and sh:
+            # найти low before last high
+            last_h = sh[-1]
+            lows_before = [x for x in sl if x["i"] < last_h["i"]]
+            if lows_before:
+                ote = calc_ote_zone(lows_before[-1]["price"], last_h["price"], 1)
+        if st["bias"] <= 0 and sh and sl:
+            last_l = sl[-1]
+            highs_before = [x for x in sh if x["i"] < last_l["i"]]
+            if highs_before:
+                ote = calc_ote_zone(last_l["price"], highs_before[-1]["price"], -1)
+
+    pad = 0.15 * atr
+    near_ob_l = any(price_in_zone(price, b, pad) for b in obs_b)
+    near_ob_s = any(price_in_zone(price, b, pad) for b in obs_s)
+    near_fvg_l = any(price_in_zone(price, g, pad) for g in fvgs if g["side"] == "bullish")
+    near_fvg_s = any(price_in_zone(price, g, pad) for g in fvgs if g["side"] == "bearish")
+    near_ote_l = bool(ote and ote["side"] == "bullish" and price_in_zone(price, ote, pad))
+    near_ote_s = bool(ote and ote["side"] == "bearish" and price_in_zone(price, ote, pad))
+
+    # BOS в нашу сторону: event BOS того же направления или bias совпал
+    bos_ok_long = st["bias"] == 1 and (
+        st["last_event"] in ("BOS", "CHoCH") and st["event_dir"] == 1 or st["bias"] == 1
+    )
+    bos_ok_short = st["bias"] == -1 and (
+        st["last_event"] in ("BOS", "CHoCH") and st["event_dir"] == -1 or st["bias"] == -1
+    )
+    # чуть строже если REQUIRE_BOS
+    if SMC_REQUIRE_BOS:
+        bos_ok_long = st["bias"] == 1 and st["event_dir"] == 1 and st["last_event"] in ("BOS", "CHoCH")
+        bos_ok_short = st["bias"] == -1 and st["event_dir"] == -1 and st["last_event"] in ("BOS", "CHoCH")
+        # если события давно нет — разрешаем по чистому bias HH/HL
+        if st["last_event"] is None:
+            bos_ok_long = st["bias"] == 1
+            bos_ok_short = st["bias"] == -1
+
+    zone_ok_long = near_ob_l or near_fvg_l or near_ote_l
+    zone_ok_short = near_ob_s or near_fvg_s or near_ote_s
+    if not SMC_REQUIRE_ZONE:
+        zone_ok_long = zone_ok_short = True
+
+    parts = [f"bias={'↑' if st['bias']==1 else ('↓' if st['bias']==-1 else '—')}"]
+    if st["last_event"]:
+        parts.append(f"{st['last_event']}{'↑' if st['event_dir']==1 else '↓'}")
+    if near_ob_l or near_ob_s:
+        parts.append("OB")
+    if near_fvg_l or near_fvg_s:
+        parts.append("FVG")
+    if near_ote_l or near_ote_s:
+        parts.append("OTE")
+
+    return {
+        "bias": st["bias"],
+        "last_event": st["last_event"],
+        "event_dir": st["event_dir"],
+        "bos_ok_long": bos_ok_long,
+        "bos_ok_short": bos_ok_short,
+        "obs": obs_b + obs_s,
+        "fvgs": fvgs,
+        "ote": ote,
+        "swing_high": st["swing_high"],
+        "swing_low": st["swing_low"],
+        "near_ob": near_ob_l or near_ob_s,
+        "near_fvg": near_fvg_l or near_fvg_s,
+        "near_ote": near_ote_l or near_ote_s,
+        "zone_ok_long": zone_ok_long,
+        "zone_ok_short": zone_ok_short,
+        "summary": " · ".join(parts),
+    }
+
+
+def smc_allows(side_dir: int, smc: dict) -> bool:
+    if not SMC_ENABLED or not smc:
+        return True
+    if side_dir == 1:
+        if SMC_REQUIRE_BOS and not smc.get("bos_ok_long"):
+            return False
+        if SMC_REQUIRE_ZONE and not smc.get("zone_ok_long"):
+            return False
+        return True
+    if side_dir == -1:
+        if SMC_REQUIRE_BOS and not smc.get("bos_ok_short"):
+            return False
+        if SMC_REQUIRE_ZONE and not smc.get("zone_ok_short"):
+            return False
+        return True
+    return False
 
 
 def _vol_ok(row) -> bool:
@@ -947,12 +1259,398 @@ def scan_early_warnings(ex, symbols: list[str]) -> list[tuple]:
     return out[:EARLY_MAX_PER_SCAN]
 
 
-def position_size(entry: float, stop: float) -> float:
-    risk_usdt = BALANCE * (RISK_PCT / 100.0)
+# Макс. уход цены от сигнального entry (в ATR), иначе вход отменяется
+REVALIDATE_ATR = float(os.getenv("REVALIDATE_ATR", "0.45"))
+USE_EXCHANGE_BALANCE = os.getenv("USE_EXCHANGE_BALANCE", "1").strip() == "1"
+STATS_FILE = os.getenv("STATS_FILE", "/tmp/inflow_trade_journal.json")
+
+
+def get_equity_usdt(ex=None) -> float:
+    """Реальный USDT equity с биржи; fallback на BALANCE из env."""
+    if not USE_EXCHANGE_BALANCE:
+        return float(BALANCE)
+    try:
+        ex = ex or get_trade_exchange()
+        if ex is None:
+            return float(BALANCE)
+        bal = ex.fetch_balance({"type": "swap"})
+        # unified: total/free USDT
+        usdt = bal.get("USDT") or {}
+        for k in ("total", "free", "used"):
+            if usdt.get(k) is not None:
+                try:
+                    v = float(usdt[k])
+                    if k == "total" and v > 0:
+                        return v
+                except Exception:
+                    pass
+        total = usdt.get("total")
+        if total is not None and float(total) > 0:
+            return float(total)
+        free = usdt.get("free")
+        if free is not None and float(free) > 0:
+            return float(free)
+        # иногда ccxt кладёт в total["USDT"]
+        if isinstance(bal.get("total"), dict) and bal["total"].get("USDT"):
+            return float(bal["total"]["USDT"])
+    except Exception as e:
+        log("get_equity_usdt:", str(e)[:120])
+    return float(BALANCE)
+
+
+def position_size(entry: float, stop: float, equity: float | None = None) -> float:
+    eq = float(equity) if equity is not None else float(BALANCE)
+    risk_usdt = eq * (RISK_PCT / 100.0)
     stop_dist = abs(entry - stop)
     if stop_dist <= 0:
         return 0.0
     return risk_usdt / stop_dist
+
+
+def l2_snapshot(ex, symbol: str, levels: int = 15) -> dict | None:
+    """Снимок L2: спред, глубина, OBI, ближайшие стены."""
+    try:
+        ob = ex.fetch_order_book(symbol, limit=max(levels, 10))
+        bids = ob.get("bids") or []
+        asks = ob.get("asks") or []
+        if not bids or not asks:
+            return None
+        best_bid = float(bids[0][0])
+        best_ask = float(asks[0][0])
+        mid = (best_bid + best_ask) / 2
+        if mid <= 0:
+            return None
+        spread_bps = (best_ask - best_bid) / mid * 10000
+
+        bid_vol = sum(float(x[1]) for x in bids[:levels])
+        ask_vol = sum(float(x[1]) for x in asks[:levels])
+        bid_usdt = sum(float(x[0]) * float(x[1]) for x in bids[:levels])
+        ask_usdt = sum(float(x[0]) * float(x[1]) for x in asks[:levels])
+        total = bid_vol + ask_vol
+        obi = (bid_vol - ask_vol) / total if total > 0 else 0.0
+
+        def _wall(side_levels, side):
+            if len(side_levels) < 5:
+                return None
+            vols = [float(x[1]) for x in side_levels[:levels]]
+            med = float(np.median(vols)) if vols else 0
+            if med <= 0:
+                return None
+            best = max(side_levels[:levels], key=lambda x: float(x[1]))
+            v = float(best[1])
+            if v < med * L2_MAX_WALL_MULT:
+                return None
+            return {"side": side, "price": float(best[0]), "vol": v, "mult": v / med}
+
+        return {
+            "best_bid": best_bid,
+            "best_ask": best_ask,
+            "mid": mid,
+            "spread_bps": spread_bps,
+            "obi": obi,
+            "bid_usdt": bid_usdt,
+            "ask_usdt": ask_usdt,
+            "depth_usdt": bid_usdt + ask_usdt,
+            "wall_bid": _wall(bids, "bid"),
+            "wall_ask": _wall(asks, "ask"),
+            "bids": bids[:levels],
+            "asks": asks[:levels],
+        }
+    except Exception as e:
+        log("l2_snapshot:", str(e)[:120])
+        return None
+
+
+def l2_execution_gate(ex, symbol: str, side_dir: int, amount: float) -> dict:
+    """
+    Движок исполнения по L2.
+    Возвращает:
+      ok, mode ('market'|'limit'|'abort'), price, reason, snap
+    """
+    if not L2_ENABLED:
+        return {"ok": True, "mode": "market", "price": None, "reason": "L2 выкл", "snap": None}
+
+    snap = l2_snapshot(ex, symbol, levels=OBI_LEVELS)
+    if not snap:
+        # нет стакана — не блокируем полностью, но market с пометкой
+        return {"ok": True, "mode": "market", "price": None, "reason": "стакан н/д → market", "snap": None}
+
+    # 1) спред
+    if snap["spread_bps"] > L2_MAX_SPREAD_BPS:
+        return {
+            "ok": False, "mode": "abort", "price": None,
+            "reason": f"L2: спред {snap['spread_bps']:.1f} bps > {L2_MAX_SPREAD_BPS}",
+            "snap": snap,
+        }
+
+    # 2) глубина
+    our_depth = snap["bid_usdt"] if side_dir == -1 else snap["ask_usdt"]
+    # для покупки важна глубина асков; для продажи — бидов
+    depth_side = snap["ask_usdt"] if side_dir == 1 else snap["bid_usdt"]
+    if snap["depth_usdt"] < L2_MIN_DEPTH_USDT:
+        return {
+            "ok": False, "mode": "abort", "price": None,
+            "reason": f"L2: тонкий стакан {snap['depth_usdt']:.0f} USDT < {L2_MIN_DEPTH_USDT:.0f}",
+            "snap": snap,
+        }
+
+    # 3) OBI в нашу сторону
+    if side_dir == 1 and snap["obi"] < -abs(L2_MIN_OBI):
+        return {
+            "ok": False, "mode": "abort", "price": None,
+            "reason": f"L2: OBI {snap['obi']:+.2f} против лонга",
+            "snap": snap,
+        }
+    if side_dir == -1 and snap["obi"] > abs(L2_MIN_OBI):
+        return {
+            "ok": False, "mode": "abort", "price": None,
+            "reason": f"L2: OBI {snap['obi']:+.2f} против шорта",
+            "snap": snap,
+        }
+
+    # 4) стена против входа близко к mid
+    mid = snap["mid"]
+    if side_dir == 1 and snap.get("wall_ask"):
+        w = snap["wall_ask"]
+        dist_bps = abs(w["price"] - mid) / mid * 10000
+        if dist_bps < 15:  # стена в первых ~15 bps
+            return {
+                "ok": False, "mode": "abort", "price": None,
+                "reason": f"L2: стена асков ×{w['mult']:.1f} у {w['price']:.6g}",
+                "snap": snap,
+            }
+    if side_dir == -1 and snap.get("wall_bid"):
+        w = snap["wall_bid"]
+        dist_bps = abs(w["price"] - mid) / mid * 10000
+        if dist_bps < 15:
+            return {
+                "ok": False, "mode": "abort", "price": None,
+                "reason": f"L2: стена бидов ×{w['mult']:.1f} у {w['price']:.6g}",
+                "snap": snap,
+            }
+
+    # 5) оценка проскальзывания: хватает ли объёма на top levels
+    need = float(amount)
+    levels = snap["asks"] if side_dir == 1 else snap["bids"]
+    filled = 0.0
+    cost = 0.0
+    for px, vol in levels:
+        v = float(vol)
+        take = min(v, need - filled)
+        cost += take * float(px)
+        filled += take
+        if filled >= need * 0.999:
+            break
+    if filled < need * 0.85:
+        return {
+            "ok": False, "mode": "abort", "price": None,
+            "reason": f"L2: в стакане только {filled:.4g} из {need:.4g} — мало ликвидности",
+            "snap": snap,
+        }
+    avg_px = cost / filled if filled else mid
+    slip_bps = abs(avg_px - mid) / mid * 10000
+
+    # 6) выбор market vs limit
+    mode = "market"
+    limit_price = None
+    if L2_USE_LIMIT and snap["spread_bps"] <= 4 and slip_bps < 3:
+        # пассивный вход у лучшей цены
+        if side_dir == 1:
+            limit_price = snap["best_bid"] * (1 + L2_LIMIT_OFFSET_BPS / 10000)
+            limit_price = min(limit_price, snap["best_ask"])
+        else:
+            limit_price = snap["best_ask"] * (1 - L2_LIMIT_OFFSET_BPS / 10000)
+            limit_price = max(limit_price, snap["best_bid"])
+        mode = "limit"
+
+    return {
+        "ok": True,
+        "mode": mode,
+        "price": limit_price,
+        "reason": f"L2 ok · spread {snap['spread_bps']:.1f}bps · OBI {snap['obi']:+.2f} · slip≈{slip_bps:.1f}bps · {mode}",
+        "snap": snap,
+        "avg_px": avg_px,
+        "slip_bps": slip_bps,
+    }
+
+
+def place_with_l2(ex, symbol: str, side: str, amount: float, gate: dict, base_params: dict) -> dict:
+    """Исполняет market или limit+timeout→market по решению L2."""
+    mode = gate.get("mode") or "market"
+    if mode == "limit" and gate.get("price"):
+        try:
+            limit_price = float(ex.price_to_precision(symbol, gate["price"]))
+            order = ex.create_order(symbol, "limit", side, amount, limit_price, base_params)
+            oid = order.get("id") if order else None
+            # ждём заполнения
+            t0 = time.time()
+            filled = False
+            while time.time() - t0 < L2_LIMIT_TIMEOUT_SEC:
+                time.sleep(1.2)
+                try:
+                    o = ex.fetch_order(oid, symbol) if oid else None
+                    st = (o or {}).get("status") or ""
+                    if st in ("closed", "filled"):
+                        filled = True
+                        return {"order": o, "mode": "limit", "note": "limit filled"}
+                    if st in ("canceled", "cancelled", "rejected"):
+                        break
+                except Exception:
+                    break
+            # не заполнился — отмена и market
+            try:
+                if oid:
+                    ex.cancel_order(oid, symbol)
+            except Exception as e:
+                log("cancel limit:", str(e)[:100])
+            order = ex.create_order(symbol, "market", side, amount, None, base_params)
+            return {"order": order, "mode": "limit→market", "note": "limit timeout, market"}
+        except Exception as e:
+            log("limit failed, market:", str(e)[:120])
+            order = ex.create_order(symbol, "market", side, amount, None, base_params)
+            return {"order": order, "mode": "market", "note": f"limit error→market"}
+    order = ex.create_order(symbol, "market", side, amount, None, base_params)
+    return {"order": order, "mode": "market", "note": gate.get("reason") or "market"}
+
+
+def revalidate_entry(ex, sig: dict) -> tuple[bool, str, float | None]:
+    """
+    Перед ордером: цена не должна уйти слишком далеко от сигнального entry.
+    Возвращает (ok, reason, last_price).
+    """
+    try:
+        price = fetch_last_price(ex, sig["symbol"])
+        if price is None:
+            # public ticker fallback
+            t_ex = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+            price = fetch_last_price(t_ex, sig["symbol"])
+        if price is None:
+            return False, "нет цены для ре-валидации", None
+        entry = float(sig["entry"])
+        atr = float(sig.get("atr") or 0)
+        dist = abs(price - entry)
+        if atr > 0:
+            if dist > REVALIDATE_ATR * atr:
+                return (
+                    False,
+                    f"цена ушла {dist/atr:.2f} ATR от входа (лимит {REVALIDATE_ATR})",
+                    price,
+                )
+        else:
+            if dist / entry > 0.004:  # 0.4% без ATR
+                return False, f"цена ушла {dist/entry*100:.2f}% от входа", price
+        # направление: для лонга не входить сильно выше; для шорта — сильно ниже
+        if sig.get("dir") == 1 and price > entry + (0.35 * atr if atr else entry * 0.003):
+            return False, "лонг: цена уже ушла вверх, опоздание", price
+        if sig.get("dir") == -1 and price < entry - (0.35 * atr if atr else entry * 0.003):
+            return False, "шорт: цена уже ушла вниз, опоздание", price
+        return True, "ok", price
+    except Exception as e:
+        return False, f"ре-валидация: {e}", None
+
+
+def ensure_sl_tp(ex, symbol: str, amount: float, dir_: int, stop: float, tp: float) -> str:
+    """После входа дожимает SL/TP. Возвращает текстовый статус."""
+    notes = []
+    close_side = "sell" if dir_ == 1 else "buy"
+    base = {"category": "linear", "positionIdx": 0, "reduceOnly": True}
+    # trading-stop через implicit API если есть
+    try:
+        if hasattr(ex, "private_post_v5_position_trading_stop"):
+            ex.private_post_v5_position_trading_stop({
+                "category": "linear",
+                "symbol": ex.market(symbol)["id"],
+                "stopLoss": str(stop),
+                "takeProfit": str(tp),
+                "positionIdx": 0,
+            })
+            return "SL/TP выставлены (trading-stop)"
+    except Exception as e:
+        notes.append(f"trading-stop: {str(e)[:80]}")
+    try:
+        ex.create_order(
+            symbol, "market", close_side, amount, None,
+            {**base, "stopLossPrice": float(stop)},
+        )
+        notes.append("SL ok")
+    except Exception as e:
+        notes.append(f"SL fail: {str(e)[:80]}")
+    try:
+        ex.create_order(
+            symbol, "limit", close_side, amount, float(tp),
+            base,
+        )
+        notes.append("TP ok")
+    except Exception as e:
+        notes.append(f"TP fail: {str(e)[:80]}")
+    return "; ".join(notes) if notes else "SL/TP не подтверждены"
+
+
+def save_journal():
+    try:
+        import json as _json
+        with open(STATS_FILE, "w", encoding="utf-8") as f:
+            _json.dump({
+                "history": TRADE_HISTORY[-200:],
+                "daily_pnl_r": STATE.get("daily_pnl_r"),
+                "closed_today": STATE.get("closed_today"),
+            }, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log("save_journal:", e)
+
+
+def load_journal():
+    global TRADE_HISTORY
+    try:
+        import json as _json
+        if not os.path.isfile(STATS_FILE):
+            return
+        with open(STATS_FILE, "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        hist = data.get("history") or []
+        if isinstance(hist, list):
+            TRADE_HISTORY = hist[-200:]
+            log(f"Журнал загружен: {len(TRADE_HISTORY)} сделок")
+    except Exception as e:
+        log("load_journal:", e)
+
+
+def calc_stats(history: list | None = None) -> dict:
+    h = history if history is not None else TRADE_HISTORY
+    if not h:
+        return {
+            "n": 0, "wins": 0, "losses": 0, "be": 0,
+            "winrate": 0.0, "sum_r": 0.0, "avg_r": 0.0,
+            "expectancy": 0.0, "max_dd_r": 0.0, "pf": 0.0,
+        }
+    wins = [x for x in h if float(x.get("pnl_r") or 0) > 0]
+    losses = [x for x in h if float(x.get("pnl_r") or 0) < 0]
+    be = [x for x in h if float(x.get("pnl_r") or 0) == 0]
+    sum_r = sum(float(x.get("pnl_r") or 0) for x in h)
+    gross_win = sum(float(x["pnl_r"]) for x in wins) if wins else 0.0
+    gross_loss = abs(sum(float(x["pnl_r"]) for x in losses)) if losses else 0.0
+    pf = (gross_win / gross_loss) if gross_loss > 0 else (999.0 if gross_win > 0 else 0.0)
+    # equity curve in R
+    eq = peak = 0.0
+    max_dd = 0.0
+    for x in h:
+        eq += float(x.get("pnl_r") or 0)
+        peak = max(peak, eq)
+        max_dd = min(max_dd, eq - peak)
+    n = len(h)
+    wr = len(wins) / n * 100 if n else 0.0
+    return {
+        "n": n,
+        "wins": len(wins),
+        "losses": len(losses),
+        "be": len(be),
+        "winrate": wr,
+        "sum_r": sum_r,
+        "avg_r": sum_r / n if n else 0.0,
+        "expectancy": sum_r / n if n else 0.0,
+        "max_dd_r": max_dd,
+        "pf": pf,
+    }
 
 
 # ----------------------------- управление активным сигналом -----------------------------
@@ -1077,13 +1775,17 @@ def _resolve_symbol(ex, symbol: str) -> str:
     return symbol
 
 
-def _amount_for_signal(ex, symbol: str, sig: dict) -> float:
-    qty = position_size(sig["entry"], sig["stop"])
+def _amount_for_signal(ex, symbol: str, sig: dict, equity: float | None = None) -> float:
+    qty = position_size(sig["entry"], sig["stop"], equity=equity)
     try:
         m = ex.market(symbol)
         min_amt = float((m.get("limits") or {}).get("amount", {}).get("min") or 0)
         qty = float(ex.amount_to_precision(symbol, qty))
         if min_amt and qty < min_amt:
+            # не раздуваем риск выше 2x от плана
+            planned = position_size(sig["entry"], sig["stop"], equity=equity)
+            if min_amt > planned * 2.5:
+                return 0.0
             qty = float(ex.amount_to_precision(symbol, min_amt))
     except Exception:
         qty = float(f"{qty:.6f}")
@@ -1091,7 +1793,14 @@ def _amount_for_signal(ex, symbol: str, sig: dict) -> float:
 
 
 def open_exchange_trade(sig: dict) -> dict:
-    """Market-вход на Bybit Demo/Live + SL/TP (best effort)."""
+    """
+    Вход на Bybit:
+      1) ре-валидация цены
+      2) размер от equity
+      3) L2 gate (спред / глубина / стены / OBI)
+      4) limit или market
+      5) дожим SL/TP
+    """
     if not TRADE_ENABLED:
         return {"ok": False, "msg": "TRADE_ENABLED=0 — только сигнал, без ордера"}
     ex = get_trade_exchange()
@@ -1099,23 +1808,23 @@ def open_exchange_trade(sig: dict) -> dict:
         return {"ok": False, "msg": "Нет BYBIT_API_KEY / BYBIT_API_SECRET"}
 
     symbol = _resolve_symbol(ex, sig["symbol"])
-    side = "buy" if sig["dir"] == 1 else "sell"
-    amount = _amount_for_signal(ex, symbol, sig)
+
+    ok, reason, last_px = revalidate_entry(ex, sig)
+    if not ok:
+        return {"ok": False, "msg": f"Ре-валидация: {reason}"}
+
+    equity = get_equity_usdt(ex)
+    amount = _amount_for_signal(ex, symbol, sig, equity=equity)
     if amount <= 0:
-        return {"ok": False, "msg": "Объём = 0 после округления"}
+        return {"ok": False, "msg": f"Объём = 0 (equity={equity:.2f} USDT)"}
 
-    # префлайт: баланс (сразу видно 10003/10005)
-    try:
-        bal = ex.fetch_balance()
-        usdt = (bal.get("USDT") or {}).get("free")
-        log(f"Demo balance USDT free={usdt}")
-    except Exception as e:
-        return {"ok": False, "msg": _bybit_err_hint(str(e))}
+    side = "buy" if sig["dir"] == 1 else "sell"
+    base_params = {"category": "linear", "positionIdx": 0}
 
-    base_params = {
-        "category": "linear",
-        "positionIdx": 0,  # one-way mode
-    }
+    # L2 execution gate
+    gate = l2_execution_gate(ex, symbol, sig["dir"], amount)
+    if not gate.get("ok"):
+        return {"ok": False, "msg": gate.get("reason", "L2 abort")}
 
     try:
         try:
@@ -1123,54 +1832,31 @@ def open_exchange_trade(sig: dict) -> dict:
         except Exception as e:
             log("set_leverage:", str(e)[:140])
 
-        order = None
-        last_err = None
-        # 1) market + SL/TP в одном запросе
-        try:
-            params = {
-                **base_params,
-                "stopLoss": str(sig["stop"]),
-                "takeProfit": str(sig["tp"]),
-            }
-            order = ex.create_order(symbol, "market", side, amount, None, params)
-        except Exception as e1:
-            last_err = e1
-            log("order+SL/TP:", str(e1)[:180])
-            # 2) простой market
-            try:
-                order = ex.create_order(symbol, "market", side, amount, None, base_params)
-            except Exception as e2:
-                last_err = e2
-                log("plain market:", str(e2)[:180])
-                return {"ok": False, "msg": _bybit_err_hint(str(e2))}
+        placed = place_with_l2(ex, symbol, side, amount, gate, base_params)
+        order = placed.get("order")
+        if not order:
+            return {"ok": False, "msg": "Ордер не создан после L2"}
 
-        # SL/TP отдельными ордерами, если не вшились
-        try:
-            close_side = "sell" if side == "buy" else "buy"
-            ex.create_order(
-                symbol, "market", close_side, amount, None,
-                {**base_params, "stopLossPrice": float(sig["stop"]), "reduceOnly": True},
-            )
-        except Exception as e:
-            log("extra SL:", str(e)[:120])
-        try:
-            close_side = "sell" if side == "buy" else "buy"
-            ex.create_order(
-                symbol, "limit", close_side, amount, float(sig["tp"]),
-                {**base_params, "reduceOnly": True},
-            )
-        except Exception as e:
-            log("extra TP:", str(e)[:120])
+        sltp = ensure_sl_tp(ex, symbol, amount, sig["dir"], float(sig["stop"]), float(sig["tp"]))
 
-        oid = None
-        if order:
-            oid = order.get("id") or (order.get("info") or {}).get("orderId")
+        oid = order.get("id") or (order.get("info") or {}).get("orderId")
         mode = "DEMO" if BYBIT_DEMO else "LIVE"
+        risk_usdt = equity * (RISK_PCT / 100.0)
+        exec_mode = placed.get("mode", "market")
         return {
             "ok": True,
-            "msg": f"{mode} market {side} {amount} {symbol}",
+            "msg": (
+                f"{mode} {exec_mode} {side} {amount} {symbol} | "
+                f"equity {equity:.2f} | risk≈{risk_usdt:.2f} | "
+                f"{gate.get('reason')} | {sltp}"
+            ),
             "order_id": oid,
             "amount": amount,
+            "equity": equity,
+            "fill_price": last_px,
+            "sltp": sltp,
+            "l2": gate.get("reason"),
+            "exec_mode": exec_mode,
         }
     except Exception as e:
         return {"ok": False, "msg": _bybit_err_hint(str(e))}
@@ -1368,17 +2054,37 @@ def close_active_signal(reason: str, pnl_r: float, price: float, skip_exchange: 
     STATE["closed_today"] += 1
     STATE["active_signal"] = None
 
+    # фактический R по цене выхода, если есть risk
+    risk = abs(float(act.get("risk") or 0)) or abs(float(act["entry"]) - float(act["stop"]))
+    if risk > 0 and price:
+        if act.get("dir") == 1:
+            real_r = (float(price) - float(act["entry"])) / risk
+        else:
+            real_r = (float(act["entry"]) - float(price)) / risk
+        # для стопа/цели оставляем плановые ±1/±2 если близко
+        if reason == "стоп":
+            pnl_r = -1.0
+        elif "цель" in reason:
+            pnl_r = float(RR_TARGET)
+        else:
+            pnl_r = round(real_r, 2)
+
     TRADE_HISTORY.append({
         "symbol": act["symbol"],
         "side": act["side"],
         "entry": act["entry"],
+        "exit": price,
+        "stop": act.get("stop"),
+        "tp": act.get("tp"),
         "pnl_r": pnl_r,
         "reason": reason,
         "ts": time.time(),
         "traded": act.get("traded"),
+        "amount": act.get("trade_amount"),
     })
-    if len(TRADE_HISTORY) > 30:
-        del TRADE_HISTORY[:-30]
+    if len(TRADE_HISTORY) > 200:
+        del TRADE_HISTORY[:-200]
+    save_journal()
 
     base = act["symbol"].split("/")[0]
     side_ru = "ЛОНГ" if act["side"] == "LONG" else "ШОРТ"
@@ -1734,10 +2440,13 @@ def fmt_signal(sig: dict) -> str:
     return (
         f"{side_emoji}  {base}USDT   ·   {side_ru}\n"
         f"{'━' * 28}\n"
-        f"Тренд H1 → Снятие стопов → Подтверждение\n"
-        f"Сетап: Sweep + фильтр ложного пробоя\n"
+        f"Тренд H1 → Структура → Sweep → Подтверждение\n"
+        f"Сетап: SMC + Sweep + false-break filter\n"
         f"Глубина прокола: {sig.get('sweep_depth_atr', 0):.2f} ATR\n"
         f"День: {day_txt}\n"
+        f"\n"
+        f"🏗 Структура (BOS/CHoCH · OB · FVG · OTE)\n"
+        f"{(sig.get('smc') or {}).get('summary', 'smc: н/д')}\n"
         f"\n"
         f"🔬 Микроструктура\n"
         f"{micro_txt}\n"
@@ -1747,6 +2456,7 @@ def fmt_signal(sig: dict) -> str:
         f"• {pull_txt}\n"
         f"• {conf_txt}\n"
         f"• {day_rule}\n"
+        f"• SMC: {(sig.get('smc') or {}).get('summary', '—')}\n"
         f"\n"
         f"📊  Схема\n"
         f"{scheme}\n"
@@ -1998,6 +2708,25 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         if sig is None:
             continue
 
+        # SMC: структура H1 (BOS/CHoCH) + зоны M15 (OB/FVG/OTE)
+        smc_h1 = analyze_smc(df_h1)
+        smc_m15 = analyze_smc(df_m15)
+        # BOS/bias — с H1; зоны входа — с M15 (ближе к точке входа)
+        smc = {
+            **smc_m15,
+            "bias": smc_h1.get("bias", 0),
+            "last_event": smc_h1.get("last_event"),
+            "event_dir": smc_h1.get("event_dir", 0),
+            "bos_ok_long": smc_h1.get("bos_ok_long"),
+            "bos_ok_short": smc_h1.get("bos_ok_short"),
+            "summary": f"H1:{smc_h1.get('summary')} | M15:{smc_m15.get('summary')}",
+            "zone_ok_long": smc_m15.get("zone_ok_long"),
+            "zone_ok_short": smc_m15.get("zone_ok_short"),
+        }
+        if not smc_allows(trend, smc):
+            skipped_obi += 1  # считаем в общем «отсеве фильтров»
+            continue
+
         # Микроструктура (стакан + поток сделок) — только кандидаты
         ms = None
         if OBI_ENABLED:
@@ -2014,6 +2743,7 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         sig["tfi"] = ms["tfi"] if ms else None
         sig["micro_score"] = ms["score"] if ms else None
         sig["micro"] = ms
+        sig["smc"] = smc
         # график с уровнями для карточки
         try:
             sig["chart_path"] = render_signal_chart(df_m15, sig)
@@ -2026,7 +2756,7 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
     if skipped_day:
         log(f"Отсеяно по дневному контексту: {skipped_day}")
     if skipped_obi:
-        log(f"Отсеяно по Order Book Imbalance: {skipped_obi}")
+        log(f"Отсеяно фильтрами (SMC/OBI): {skipped_obi}")
 
     if found:
         def rank(s):
@@ -2055,6 +2785,7 @@ def scanner_loop():
     last_heartbeat = time.time()
     last_price_check = 0.0
     seen_ts = set()
+    load_journal()
 
     send_telegram(
         f"✅ inflow_scanner_v4_full запущен\n"
@@ -2066,8 +2797,7 @@ def scanner_loop():
         f"Риск {RISK_PCT}% | 2R | 1 сделка\n"
         f"\n"
         f"Кнопки: Открыть / Пропустить / Закрыть\n"
-        f"Ранние алерты: {'ВКЛ' if EARLY_ENABLED else 'выкл'} | "
-        f"Зоны стопов: {'ВКЛ' if LIQ_ENABLED else 'выкл'} | "
+        f"SMC: {'ВКЛ' if SMC_ENABLED else 'выкл'} (BOS/CHoCH/OB/FVG/OTE) | "
         f"OBI: {'ВКЛ' if OBI_ENABLED else 'выкл'}\n"
         f"Торговля: {'ВКЛ' if TRADE_ENABLED else 'выкл'} | "
         f"Авто: {'ВКЛ' if AUTO_TRADE else 'выкл'} | "
@@ -2380,20 +3110,49 @@ def _history_text() -> str:
             return (
                 f"Мои сделки\n{'━' * 28}\n"
                 f"Сейчас открыта: {act['symbol']} {act['side']}\n"
-                f"Закрытых за сессию: 0"
+                f"Закрытых: 0"
             )
-        return "Мои сделки\nПока пусто за эту сессию."
+        return "Мои сделки\nПока пусто."
     lines = [f"Мои сделки (последние {min(10, len(TRADE_HISTORY))})", "━" * 28]
     for h in TRADE_HISTORY[-10:][::-1]:
         base = h["symbol"].split("/")[0]
         lines.append(
-            f"{base} {h['side']} → {h['pnl_r']:+.1f}R · {h['reason']}"
+            f"{base} {h['side']} → {float(h['pnl_r']):+.2f}R · {h['reason']}"
             f"{' · биржа' if h.get('traded') else ''}"
         )
     act = STATE.get("active_signal")
     if act:
         lines.append(f"\nСейчас: {act['symbol']} {act['side']}")
     return "\n".join(lines)
+
+
+def _stats_text() -> str:
+    st = calc_stats()
+    if st["n"] == 0:
+        return (
+            "Статистика\n"
+            f"{'━' * 28}\n"
+            "Пока нет закрытых сделок в журнале.\n"
+            "После стопов/тейков здесь появятся winrate, PF, DD."
+        )
+    return (
+        f"Статистика\n"
+        f"{'━' * 28}\n"
+        f"Сделок: {st['n']}  (W {st['wins']} / L {st['losses']} / BE {st['be']})\n"
+        f"Winrate: {st['winrate']:.1f}%\n"
+        f"Сумма R: {st['sum_r']:+.2f}R\n"
+        f"Средний R: {st['avg_r']:+.3f}R\n"
+        f"Expectancy: {st['expectancy']:+.3f}R / сделку\n"
+        f"Profit Factor: {st['pf']:.2f}\n"
+        f"Max DD: {st['max_dd_r']:.2f}R\n"
+        f"\n"
+        f"Дневной PnL: {STATE['daily_pnl_r']:+.2f}R\n"
+        f"Режим: {'DEMO' if BYBIT_DEMO else 'LIVE'} | "
+        f"Авто: {'ON' if AUTO_TRADE else 'OFF'} | "
+        f"Trade: {'ON' if TRADE_ENABLED else 'OFF'}\n"
+        f"\n"
+        f"Это журнал бота, не гарантия будущих результатов."
+    )
 
 
 def handle_command(text: str):
@@ -2421,6 +3180,10 @@ def handle_command(text: str):
 
     if cmd in ("мои сделки", "Мои сделки"):
         send_telegram(_history_text(), reply_markup=main_menu_keyboard())
+        return
+
+    if cmd in ("/stats", "статистика", "Статистика"):
+        send_telegram(_stats_text(), reply_markup=main_menu_keyboard())
         return
 
     if cmd in ("я вышел", "Я вышел"):
