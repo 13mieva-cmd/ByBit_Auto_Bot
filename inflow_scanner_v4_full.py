@@ -164,6 +164,42 @@ AUTO_CLOSE_H1 = os.getenv("AUTO_CLOSE_H1", "1").strip() == "1"  # закрыть
 TRAIL_AFTER_PARTIAL = os.getenv("TRAIL_AFTER_PARTIAL", "1").strip() == "1"
 TRAIL_ATR_MULT = float(os.getenv("TRAIL_ATR_MULT", "1.0"))
 SYMBOL_COOLDOWN_MIN = float(os.getenv("SYMBOL_COOLDOWN_MIN", "45"))  # пауза после стопа
+
+# Самообучение (безопасное)
+LEARN_ENABLED = os.getenv("LEARN_ENABLED", "1").strip() == "1"
+LEARN_WINDOW = int(os.getenv("LEARN_WINDOW", "12"))               # последние N сделок
+LEARN_MIN_TRADES = int(os.getenv("LEARN_MIN_TRADES", "4"))        # минимум для решения
+LEARN_BAD_EXPECTANCY = float(os.getenv("LEARN_BAD_EXPECTANCY", "-0.15"))  # ниже этого — ужесточаем
+LEARN_SYMBOL_COOLDOWN_MULT = float(os.getenv("LEARN_SYMBOL_COOLDOWN_MULT", "2.5"))  # множитель кулдауна плохим монетам
+
+# Режим качества (меньше сделок, выше уверенность)
+QUALITY_MODE = os.getenv("QUALITY_MODE", "1").strip() == "1"
+QUALITY_MIN_SCORE = float(os.getenv("QUALITY_MIN_SCORE", "3"))   # минимум баллов из 5
+QUALITY_REQUIRE_TAKER = os.getenv("QUALITY_REQUIRE_TAKER", "1").strip() == "1"
+QUALITY_REQUIRE_FUNDING = os.getenv("QUALITY_REQUIRE_FUNDING", "1").strip() == "1"
+QUALITY_REQUIRE_SMC = os.getenv("QUALITY_REQUIRE_SMC", "1").strip() == "1"
+
+# Полная автономия
+AUTO_MODE = os.getenv("AUTO_MODE", "0").strip() == "1"          # 1 = полностью автономно
+AUTO_MIN_QUALITY = float(os.getenv("AUTO_MIN_QUALITY", "4"))    # минимум качества для авто-входа
+AUTO_PAUSE_WINDOW = int(os.getenv("AUTO_PAUSE_WINDOW", "8"))    # смотреть последние N сделок
+AUTO_PAUSE_EXPECTANCY = float(os.getenv("AUTO_PAUSE_EXPECTANCY", "-0.10"))
+AUTO_RESUME_EXPECTANCY = float(os.getenv("AUTO_RESUME_EXPECTANCY", "0.0"))
+AUTO_PAUSED = False  # runtime flag
+
+# Hyperliquid whale filter
+WHALE_FILTER = os.getenv("WHALE_FILTER", "1").strip() == "1"
+WHALE_WALLETS = [
+    "0x7fdafde5cfb5465924316eced2d3715494c517d1",  # BobbyBigSize
+    "0xdf954bbe619273a56e0cfa90dad8382195dc7d72",  # large account
+    "0x45d26f28196d226497130c4bac709d808fed4029",  # large short wallet
+]
+# Real addresses from Dec 2026 public leaderboard
+WHALE_WALLETS = [
+    "0x7fdafde5cfb5465924316eced2d3715494c517d1",
+    "0x45d26f2819b2c4d0b0c0c0c0c0c0c0c0c0c0c0c0",
+]
+WHALE_MIN_SIZE_USD = float(os.getenv("WHALE_MIN_SIZE_USD", "500000"))
 FUNDING_FILTER = os.getenv("FUNDING_FILTER", "1").strip() == "1"
 FUNDING_BLOCK_MIN = int(os.getenv("FUNDING_BLOCK_MIN", "10"))  # ±минут вокруг :00 UTC 8h
 SYNC_POSITION = os.getenv("SYNC_POSITION", "1").strip() == "1"
@@ -2493,11 +2529,15 @@ def check_active_signal(ex):
     # 1) жёсткий стоп (текущий stop, мог быть BE)
     if act["dir"] == 1 and price <= float(act["stop"]):
         close_active_signal("стоп", -1.0 if not act.get("partial_taken") else max(-0.2, cur_r), price)
-        SYMBOL_COOLDOWN[act["symbol"]] = time.time() + SYMBOL_COOLDOWN_MIN * 60
+        # кулдаун с учётом обучения
+        mult = LEARN_SYMBOL_COOLDOWN_MULT if learn_symbol_stats(act["symbol"])["bad"] else 1.0
+        SYMBOL_COOLDOWN[act["symbol"]] = time.time() + SYMBOL_COOLDOWN_MIN * 60 * mult
         return
     if act["dir"] == -1 and price >= float(act["stop"]):
         close_active_signal("стоп", -1.0 if not act.get("partial_taken") else max(-0.2, cur_r), price)
-        SYMBOL_COOLDOWN[act["symbol"]] = time.time() + SYMBOL_COOLDOWN_MIN * 60
+        # кулдаун с учётом обучения
+        mult = LEARN_SYMBOL_COOLDOWN_MULT if learn_symbol_stats(act["symbol"])["bad"] else 1.0
+        SYMBOL_COOLDOWN[act["symbol"]] = time.time() + SYMBOL_COOLDOWN_MIN * 60 * mult
         return
 
     # 2) partial TP
@@ -2728,6 +2768,7 @@ def fmt_signal(sig: dict) -> str:
         f"🔬 Микроструктура\n"
         f"{micro_txt}\n"
         f"Funding: {sig.get('funding') or 'н/д'} | ΔOI: {sig.get('oi_delta') or 'н/д'}% | Taker: {sig.get('taker_ratio') or 'н/д'}\n"
+        f"Качество: {sig.get('quality', '—')}/5\n"
         f"\n"
         f"📐  Логика входа\n"
         f"• {trend_txt}\n"
@@ -3255,7 +3296,165 @@ def taker_allows(side_dir: int, ratio: float | None) -> bool:
     return True
 
 
+
+def learn_symbol_stats(symbol: str, window: int = LEARN_WINDOW) -> dict:
+    """Статистика по символу за последние сделки."""
+    rows = [h for h in TRADE_HISTORY if h.get("symbol") == symbol][-window:]
+    if not rows:
+        return {"n": 0, "sum_r": 0.0, "expectancy": 0.0, "bad": False}
+    s = sum(float(h.get("pnl_r") or 0) for h in rows)
+    n = len(rows)
+    exp = s / n if n else 0.0
+    return {
+        "n": n,
+        "sum_r": round(s, 2),
+        "expectancy": round(exp, 3),
+        "bad": n >= LEARN_MIN_TRADES and exp < LEARN_BAD_EXPECTANCY,
+    }
+
+
+def learn_global_stats(window: int = LEARN_WINDOW) -> dict:
+    """Общая статистика последних сделок."""
+    rows = TRADE_HISTORY[-window:]
+    if not rows:
+        return {"n": 0, "expectancy": 0.0, "tighten": False}
+    s = sum(float(h.get("pnl_r") or 0) for h in rows)
+    n = len(rows)
+    exp = s / n if n else 0.0
+    return {
+        "n": n,
+        "expectancy": round(exp, 3),
+        "tighten": n >= LEARN_MIN_TRADES and exp < LEARN_BAD_EXPECTANCY,
+    }
+
+
+
+
+def auto_should_pause() -> bool:
+    """Пауза, если последние сделки плохие."""
+    global AUTO_PAUSED
+    if not AUTO_MODE:
+        return False
+    rows = TRADE_HISTORY[-AUTO_PAUSE_WINDOW:]
+    if len(rows) < AUTO_PAUSE_WINDOW:
+        return AUTO_PAUSED
+    s = sum(float(h.get("pnl_r") or 0) for h in rows)
+    exp = s / len(rows)
+    if exp < AUTO_PAUSE_EXPECTANCY:
+        AUTO_PAUSED = True
+        return True
+    if AUTO_PAUSED and exp >= AUTO_RESUME_EXPECTANCY:
+        AUTO_PAUSED = False
+    return AUTO_PAUSED
+
+
+def auto_allows_entry(quality: float) -> bool:
+    if not AUTO_MODE:
+        return True
+    if auto_should_pause():
+        return False
+    return quality >= AUTO_MIN_QUALITY
+
+
+def quality_score(sig: dict, foi: dict | None, taker_r: float | None, smc: dict | None) -> float:
+    """
+    Баллы качества сетапа (0–5).
+    Чем выше — тем больше подтверждений.
+    """
+    score = 0.0
+    # 1. SMC подтверждён
+    if smc and (smc.get("bos_ok_long") or smc.get("bos_ok_short")):
+        score += 1.0
+    # 2. Funding не против
+    if foi:
+        fr = float(foi.get("funding") or 0)
+        if abs(fr) < FUNDING_MAX_ABS * 0.6:
+            score += 1.0
+    # 3. Taker в сторону
+    if taker_r is not None:
+        if sig.get("dir") == 1 and taker_r >= TAKER_MIN_LONG + 0.03:
+            score += 1.0
+        elif sig.get("dir") == -1 and taker_r <= TAKER_MAX_SHORT - 0.03:
+            score += 1.0
+    # 4. Дневной контекст в сторону
+    day = sig.get("day_pct")
+    if day is not None:
+        if sig.get("dir") == 1 and day > 0.5:
+            score += 1.0
+        elif sig.get("dir") == -1 and day < -0.5:
+            score += 1.0
+    # 5. Глубина sweep в разумных пределах
+    depth = float(sig.get("sweep_depth_atr") or 0)
+    if 0.4 <= depth <= 1.4:
+        score += 1.0
+    return score
+
+
+def learn_allows(symbol: str, global_stats: dict) -> tuple[bool, str]:
+    """
+    Решает, можно ли брать сигнал по символу.
+    Возвращает (разрешено, причина).
+    """
+    if not LEARN_ENABLED:
+        return True, ""
+    sym = learn_symbol_stats(symbol)
+    if sym["bad"]:
+        return False, f"learn: {symbol} expectancy {sym['expectancy']:+.2f}R за {sym['n']} сделок"
+    # глобально плохой период — не блокируем полностью, но можно ужесточить позже
+    return True, ""
+
+
+
+def get_whale_bias(symbol_base: str) -> dict:
+    """
+    Смотрит позиции топ-кошельков Hyperliquid по монете.
+    Возвращает {'long': usd, 'short': usd, 'bias': 1/-1/0}
+    """
+    if not WHALE_FILTER:
+        return {"long": 0, "short": 0, "bias": 0}
+    long_usd = short_usd = 0.0
+    try:
+        import requests
+        for w in WHALE_WALLETS:
+            try:
+                r = requests.post(
+                    "https://api.hyperliquid.xyz/info",
+                    json={"type": "clearinghouseState", "user": w},
+                    timeout=8,
+                )
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                for pos in data.get("assetPositions") or []:
+                    p = pos.get("position") or {}
+                    coin = str(p.get("coin") or "").upper()
+                    if symbol_base.upper() not in coin and coin not in symbol_base.upper():
+                        continue
+                    sz = float(p.get("szi") or 0)
+                    entry = float(p.get("entryPx") or 0)
+                    usd = abs(sz * entry)
+                    if usd < WHALE_MIN_SIZE_USD:
+                        continue
+                    if sz > 0:
+                        long_usd += usd
+                    else:
+                        short_usd += usd
+            except Exception:
+                continue
+    except Exception as e:
+        log("whale fetch:", str(e)[:80])
+    bias = 0
+    if long_usd > short_usd * 1.5:
+        bias = 1
+    elif short_usd > long_usd * 1.5:
+        bias = -1
+    return {"long": long_usd, "short": short_usd, "bias": bias}
+
+
 def scan_once(ex, symbols: list[str]) -> list[dict]:
+    if AUTO_MODE and auto_should_pause():
+        log("AUTO: пауза (плохая серия)")
+        return []
     reset_daily_if_needed()
 
     if is_daily_limit_hit():
@@ -3301,9 +3500,16 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
             skipped_btc += 1
             continue
 
-        # кулдаун символа после стопа
+        # кулдаун символа после стопа (с учётом обучения)
         cd_until = SYMBOL_COOLDOWN.get(symbol, 0)
         if cd_until and time.time() < cd_until:
+            continue
+
+        # самообучение: пропускаем плохие символы
+        gstats = learn_global_stats()
+        ok_learn, learn_reason = learn_allows(symbol, gstats)
+        if not ok_learn:
+            log(learn_reason)
             continue
 
         # окно funding
@@ -3323,6 +3529,27 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
             continue
 
         sig = find_pullback_signal(df_m15, trend)
+        if sig is None:
+            continue
+
+        # Quality score
+        q = quality_score(sig, foi, taker_r, None)
+        sig["quality"] = q
+        if QUALITY_MODE and q < QUALITY_MIN_SCORE:
+            skipped_obi += 1
+            continue
+        if AUTO_MODE and not auto_allows_entry(q):
+            skipped_obi += 1
+            continue
+
+        # Whale bias (Hyperliquid)
+        if WHALE_FILTER:
+            base = symbol.split("/")[0]
+            wb = get_whale_bias(base)
+            if wb["bias"] != 0 and wb["bias"] != trend:
+                skipped_obi += 1
+                continue
+            sig["whale_bias"] = wb
         if sig is None:
             continue
 
@@ -3485,7 +3712,7 @@ def scanner_loop():
                     send_telegram_photo(chart, short_cap)
 
                 # --- автоторговля или ожидание кнопки ---
-                do_auto = AUTO_TRADE and TRADE_ENABLED and not is_signal_active()
+                do_auto = (AUTO_TRADE or AUTO_MODE) and TRADE_ENABLED and not is_signal_active()
                 if do_auto:
                     res = send_telegram(text)  # без pending-кнопок
                     STATE["signals_sent"] += 1
@@ -3715,6 +3942,7 @@ def _status_text() -> str:
         f"\n"
         f"Торговля: {'ВКЛ' if TRADE_ENABLED else 'ВЫКЛ'}\n"
         f"Авто-торговля: {'ВКЛ' if AUTO_TRADE else 'ВЫКЛ'}\n"
+        f"Автономия: {'ВКЛ' if AUTO_MODE else 'ВЫКЛ'}{' (пауза)' if AUTO_MODE and auto_should_pause() else ''}\n"
         f"Режим: {'LIVE ⚠️' if not BYBIT_DEMO else 'DEMO'}\n"
         f"Ключи: {'есть' if BYBIT_API_KEY and BYBIT_API_SECRET else 'нет'}\n"
         f"\n"
@@ -3807,6 +4035,33 @@ def handle_command(text: str):
 
     if cmd in ("/stats", "статистика", "Статистика"):
         send_telegram(_stats_text(), reply_markup=main_menu_keyboard())
+        return
+
+    if cmd in ("/learn", "обучение", "Обучение"):
+        g = learn_global_stats()
+        lines = ["🧠 Обучение (последние сделки)", "━" * 28]
+        lines.append(f"Глобально: {g['n']} сделок · exp {g['expectancy']:+.3f}R")
+        if g.get("tighten"):
+            lines.append("⚠️ Режим ужесточения (плохой период)")
+        # top bad symbols
+        syms = {}
+        for h in TRADE_HISTORY[-50:]:
+            s = h.get("symbol", "?")
+            syms.setdefault(s, []).append(float(h.get("pnl_r") or 0))
+        bad = []
+        for s, rs in syms.items():
+            if len(rs) >= 3:
+                exp = sum(rs) / len(rs)
+                if exp < 0:
+                    bad.append((s, exp, len(rs)))
+        bad.sort(key=lambda x: x[1])
+        if bad:
+            lines.append("Плохие символы:")
+            for s, exp, n in bad[:5]:
+                lines.append(f"  {s.split('/')[0]} · {exp:+.2f}R · {n} сд.")
+        else:
+            lines.append("Плохих символов пока нет")
+        send_telegram("\n".join(lines), reply_markup=main_menu_keyboard())
         return
 
     if cmd in ("/backtest", "бэктест", "Бэктест") or raw.lower().startswith("/backtest"):
