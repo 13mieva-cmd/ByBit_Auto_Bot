@@ -122,6 +122,40 @@ SMC_REQUIRE_ZONE = os.getenv("SMC_REQUIRE_ZONE", "1").strip() == "1"  # OB ил�
 SMC_OTE_LO = float(os.getenv("SMC_OTE_LO", "0.62"))
 SMC_OTE_HI = float(os.getenv("SMC_OTE_HI", "0.79"))
 
+# BTC-фильтр
+BTC_FILTER = os.getenv("BTC_FILTER", "1").strip() == "1"
+BTC_STORM_PCT = float(os.getenv("BTC_STORM_PCT", "1.2"))
+BTC_STORM_BARS = int(os.getenv("BTC_STORM_BARS", "3"))
+BTC_BLOCK_LONG_ON_DUMP = os.getenv("BTC_BLOCK_LONG_ON_DUMP", "1").strip() == "1"
+BTC_BLOCK_SHORT_ON_PUMP = os.getenv("BTC_BLOCK_SHORT_ON_PUMP", "1").strip() == "1"
+
+# Backtest
+BT_BARS_H1 = int(os.getenv("BT_BARS_H1", "500"))
+BT_BARS_M15 = int(os.getenv("BT_BARS_M15", "2000"))
+BT_DEFAULT_SYMBOL = os.getenv("BT_DEFAULT_SYMBOL", "BTC/USDT:USDT")
+BT_WARMUP = int(os.getenv("BT_WARMUP", "60"))
+BT_MAX_HOLD_BARS = int(os.getenv("BT_MAX_HOLD_BARS", "96"))
+BT_RR = float(os.getenv("BT_RR", "2.0"))
+BT_FEE_BPS = float(os.getenv("BT_FEE_BPS", "6"))
+BT_SLIP_BPS = float(os.getenv("BT_SLIP_BPS", "3"))
+BT_USE_SMC = os.getenv("BT_USE_SMC", "1").strip() == "1"
+BT_USE_BTC = os.getenv("BT_USE_BTC", "1").strip() == "1"
+BT_USE_DAY = os.getenv("BT_USE_DAY", "1").strip() == "1"
+BT_ONE_POSITION = os.getenv("BT_ONE_POSITION", "1").strip() == "1"
+
+# Pro management
+PARTIAL_TP = os.getenv("PARTIAL_TP", "1").strip() == "1"
+PARTIAL_R = float(os.getenv("PARTIAL_R", "1.0"))           # фиксация части на 1R
+PARTIAL_FRACTION = float(os.getenv("PARTIAL_FRACTION", "0.5"))  # 50% объёма
+BE_AFTER_PARTIAL = os.getenv("BE_AFTER_PARTIAL", "1").strip() == "1"  # стоп в безубыток
+AUTO_CLOSE_H1 = os.getenv("AUTO_CLOSE_H1", "1").strip() == "1"  # закрыть при развороте H1
+TRAIL_AFTER_PARTIAL = os.getenv("TRAIL_AFTER_PARTIAL", "1").strip() == "1"
+TRAIL_ATR_MULT = float(os.getenv("TRAIL_ATR_MULT", "1.0"))
+SYMBOL_COOLDOWN_MIN = float(os.getenv("SYMBOL_COOLDOWN_MIN", "45"))  # пауза после стопа
+FUNDING_FILTER = os.getenv("FUNDING_FILTER", "1").strip() == "1"
+FUNDING_BLOCK_MIN = int(os.getenv("FUNDING_BLOCK_MIN", "10"))  # ±минут вокруг :00 UTC 8h
+SYNC_POSITION = os.getenv("SYNC_POSITION", "1").strip() == "1"
+
 # Bybit Demo / исполнение (можно переключать кнопками в Telegram)
 BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()
 BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
@@ -133,6 +167,7 @@ MARGIN_MODE = os.getenv("MARGIN_MODE", "isolated").strip()
 
 # История закрытых сделок за сессию (для «Мои сделки»)
 TRADE_HISTORY: list[dict] = []
+SYMBOL_COOLDOWN: dict[str, float] = {}  # symbol -> unix ts until blocked
 
 # symbol -> day change % (обновляется с вселенной)
 DAY_CHANGE: dict[str, float] = {}
@@ -245,10 +280,11 @@ def main_menu_keyboard() -> dict:
     return {
         "keyboard": [
             [{"text": "Статус"}, {"text": "Статистика"}],
-            [{"text": "Мои сделки"}, {"text": "Я вышел"}],
+            [{"text": "Мои сделки"}, {"text": "Бэктест"}],
             [{"text": "Подключить авто-торговлю"}, {"text": "Отключить авто-торговлю"}],
             [{"text": "Включить live trading"}, {"text": "Выключить live trading"}],
-            [{"text": "Помощь"}, {"text": "Сброс"}],
+            [{"text": "Я вышел"}, {"text": "Сброс"}],
+            [{"text": "Помощь"}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -550,6 +586,60 @@ def get_universe(
     selected = rows[:top_n]
     DAY_CHANGE = {s: ch for s, _, ch in selected}
     return [s for s, _, _ in selected]
+
+
+# ----------------------------- BTC filter -----------------------------
+_BTC_CACHE = {"ts": 0.0, "change": 0.0, "dir": 0, "ok": False}
+
+
+def fetch_btc_context(ex) -> dict:
+    """
+    Контекст BTC на H1: изменение за BTC_STORM_BARS свечей.
+    change% > 0 рост, < 0 падение.
+    """
+    now = time.time()
+    if now - _BTC_CACHE["ts"] < 60 and _BTC_CACHE["ok"]:
+        return dict(_BTC_CACHE)
+    out = {"ts": now, "change": 0.0, "dir": 0, "ok": False, "storm": False}
+    try:
+        for sym in ("BTC/USDT:USDT", "BTC/USDT"):
+            try:
+                df = fetch_df(ex, sym, "1h", limit=max(BTC_STORM_BARS + 5, 30))
+                if len(df) < BTC_STORM_BARS + 1:
+                    continue
+                c0 = float(df["close"].iloc[-(BTC_STORM_BARS + 1)])
+                c1 = float(df["close"].iloc[-1])
+                if c0 <= 0:
+                    continue
+                ch = (c1 - c0) / c0 * 100.0
+                out["change"] = ch
+                out["dir"] = 1 if ch > 0 else (-1 if ch < 0 else 0)
+                out["storm"] = abs(ch) >= BTC_STORM_PCT
+                out["ok"] = True
+                break
+            except Exception:
+                continue
+    except Exception as e:
+        log("BTC context:", str(e)[:100])
+    _BTC_CACHE.update(out)
+    return out
+
+
+def btc_filter_allows(side_dir: int, symbol: str, btc: dict | None) -> bool:
+    """Альты: не лонг при дампе BTC, не шорт при пампе BTC."""
+    if not BTC_FILTER or not btc or not btc.get("ok"):
+        return True
+    # BTC сам себе не фильтруем жёстко
+    if "BTC" in symbol.upper():
+        return True
+    if not btc.get("storm"):
+        return True
+    ch = float(btc.get("change") or 0)
+    if side_dir == 1 and BTC_BLOCK_LONG_ON_DUMP and ch <= -BTC_STORM_PCT:
+        return False
+    if side_dir == -1 and BTC_BLOCK_SHORT_ON_PUMP and ch >= BTC_STORM_PCT:
+        return False
+    return True
 
 
 def day_bias_ok(side_dir: int, day_pct: float | None) -> bool:
@@ -2006,6 +2096,7 @@ def mark_signal_active(sig: dict):
         "dir": sig["dir"],
         "entry": sig["entry"],
         "stop": sig["stop"],
+        "stop_initial": sig["stop"],
         "tp": sig["tp"],
         "risk": sig["risk"],
         "day_pct": sig.get("day_pct"),
@@ -2018,6 +2109,7 @@ def mark_signal_active(sig: dict):
         "trade_amount": sig.get("trade_amount"),
         "order_id": sig.get("order_id"),
         "traded": bool(sig.get("traded")),
+        "partial_taken": False,
     }
     STATE["pending_signal"] = None
 
@@ -2251,17 +2343,114 @@ def send_management_alert(act: dict, health: dict, price: float):
     log(f"Алерт управления: {act['symbol']} {act['side']} → {action} ({current_r:+.2f}R)")
 
 
+def _current_r(act: dict, price: float) -> float:
+    risk = abs(float(act["entry"]) - float(act["stop_initial"])) if act.get("stop_initial") else abs(float(act["entry"]) - float(act["stop"]))
+    # risk from original stop for R calc
+    risk0 = abs(float(act["entry"]) - float(act.get("stop_initial") or act["stop"]))
+    if risk0 <= 0:
+        risk0 = abs(float(act.get("risk") or 0)) or 1e-12
+    if act["dir"] == 1:
+        return (price - float(act["entry"])) / risk0
+    return (float(act["entry"]) - price) / risk0
+
+
+def partial_close_exchange(act: dict, fraction: float) -> dict:
+    """Закрыть долю позиции на бирже."""
+    if not TRADE_ENABLED or not act.get("traded"):
+        return {"ok": False, "msg": "нет биржевой позиции"}
+    ex = get_trade_exchange()
+    if ex is None:
+        return {"ok": False, "msg": "нет ключей"}
+    symbol = _resolve_symbol(ex, act["symbol"])
+    amount = float(act.get("trade_amount") or 0) * fraction
+    if amount <= 0:
+        pos = _find_open_position(ex, symbol)
+        if pos:
+            amount = abs(float(pos.get("contracts") or 0)) * fraction
+    if amount <= 0:
+        return {"ok": False, "msg": "объём partial=0"}
+    try:
+        amount = float(ex.amount_to_precision(symbol, amount))
+        side = "sell" if act["dir"] == 1 else "buy"
+        order = ex.create_order(
+            symbol, "market", side, amount, None,
+            {"category": "linear", "positionIdx": 0, "reduceOnly": True},
+        )
+        # обновить оставшийся объём
+        left = float(act.get("trade_amount") or 0) * (1 - fraction)
+        act["trade_amount"] = left
+        return {"ok": True, "msg": f"partial {fraction*100:.0f}% закрыт ({amount})", "order": order}
+    except Exception as e:
+        return {"ok": False, "msg": _bybit_err_hint(str(e))}
+
+
+def sync_position_with_exchange(act: dict) -> None:
+    """Если на бирже позиции нет — снять сигнал в боте."""
+    if not SYNC_POSITION or not TRADE_ENABLED or not act.get("traded"):
+        return
+    ex = get_trade_exchange()
+    if ex is None:
+        return
+    try:
+        pos = _find_open_position(ex, act["symbol"])
+        if pos is None:
+            # уже закрыта на бирже (SL/TP)
+            price = fetch_last_price(ex, act["symbol"]) or act["entry"]
+            r = _current_r(act, float(price))
+            # эвристика reason
+            reason = "закрыто на бирже"
+            if r <= -0.7:
+                reason = "стоп (биржа)"
+                r = -1.0
+            elif r >= RR_TARGET * 0.8:
+                reason = "цель (биржа)"
+                r = float(RR_TARGET)
+            close_active_signal(reason, r, float(price), skip_exchange=True)
+            log(f"Sync: позиции нет на бирже → сигнал снят {act['symbol']}")
+    except Exception as e:
+        log("sync_position:", str(e)[:120])
+
+
+def funding_blocked_now() -> bool:
+    """Окно вокруг UTC funding 00:00/08:00/16:00."""
+    if not FUNDING_FILTER:
+        return False
+    utc = datetime.now(timezone.utc)
+    minutes = utc.hour * 60 + utc.minute
+    for mark in (0, 8 * 60, 16 * 60):
+        # расстояние по кругу суток
+        d = abs(minutes - mark)
+        d = min(d, 24 * 60 - d)
+        if d <= FUNDING_BLOCK_MIN:
+            return True
+    return False
+
+
 def check_active_signal(ex):
     """
-    1) Проверяет TP / SL / таймаут
-    2) Оценивает здоровье позиции (разворот / опасность)
-    3) При необходимости шлёт рекомендацию держать / закрыть
+    Pro management:
+      1) sync с биржей
+      2) SL / partial TP / full TP
+      3) BE + trail после partial
+      4) auto-close при развороте H1
+      5) таймаут и soft-алерты
     """
     act = STATE["active_signal"]
     if act is None:
         return
 
-    # Таймаут
+    # инициализация pro-полей
+    if "stop_initial" not in act:
+        act["stop_initial"] = act["stop"]
+    if "partial_taken" not in act:
+        act["partial_taken"] = False
+
+    # 0) сверка с биржей
+    sync_position_with_exchange(act)
+    if STATE["active_signal"] is None:
+        return
+    act = STATE["active_signal"]
+
     age_h = (time.time() - act["sent_at"]) / 3600
     if age_h > ACTIVE_HOURS:
         price = fetch_last_price(ex, act["symbol"]) or act["entry"]
@@ -2271,28 +2460,91 @@ def check_active_signal(ex):
     price = fetch_last_price(ex, act["symbol"])
     if price is None:
         return
+    price = float(price)
+    cur_r = _current_r(act, price)
+    if cur_r > act.get("max_favorable_r", 0):
+        act["max_favorable_r"] = cur_r
 
-    # Жёсткое закрытие по TP / SL
-    if act["dir"] == 1:  # LONG
-        if price <= act["stop"]:
-            close_active_signal("стоп", -1.0, price)
-            return
-        if price >= act["tp"]:
-            close_active_signal("цель 2R", +RR_TARGET, price)
-            return
-    else:  # SHORT
-        if price >= act["stop"]:
-            close_active_signal("стоп", -1.0, price)
-            return
-        if price <= act["tp"]:
-            close_active_signal("цель 2R", +RR_TARGET, price)
-            return
+    # 1) жёсткий стоп (текущий stop, мог быть BE)
+    if act["dir"] == 1 and price <= float(act["stop"]):
+        close_active_signal("стоп", -1.0 if not act.get("partial_taken") else max(-0.2, cur_r), price)
+        SYMBOL_COOLDOWN[act["symbol"]] = time.time() + SYMBOL_COOLDOWN_MIN * 60
+        return
+    if act["dir"] == -1 and price >= float(act["stop"]):
+        close_active_signal("стоп", -1.0 if not act.get("partial_taken") else max(-0.2, cur_r), price)
+        SYMBOL_COOLDOWN[act["symbol"]] = time.time() + SYMBOL_COOLDOWN_MIN * 60
+        return
 
-    # Мягкое управление: оценка опасности / разворота
+    # 2) partial TP
+    if PARTIAL_TP and not act.get("partial_taken") and cur_r >= PARTIAL_R:
+        pres = partial_close_exchange(act, PARTIAL_FRACTION)
+        act["partial_taken"] = True
+        msg = pres.get("msg", "")
+        if BE_AFTER_PARTIAL:
+            # стоп в безубыток + небольшой буфер
+            be = float(act["entry"])
+            buf = abs(float(act["entry"]) - float(act["stop_initial"])) * 0.05
+            if act["dir"] == 1:
+                act["stop"] = be + buf
+            else:
+                act["stop"] = be - buf
+            msg += f" | SL→BE {_fmt_price(act['stop'])}"
+        send_telegram(
+            f"🎯 Partial TP {PARTIAL_FRACTION*100:.0f}% на {PARTIAL_R:g}R\n"
+            f"{act['symbol'].split('/')[0]} {act['side']}\n"
+            f"Цена {_fmt_price(price)} · R {cur_r:+.2f}\n"
+            f"{msg}\nОстаток до {RR_TARGET:g}R / трейл"
+        )
+        log(f"Partial: {act['symbol']} {msg}")
+
+    # 3) full TP на остатке
+    if act["dir"] == 1 and price >= float(act["tp"]):
+        close_active_signal(f"цель {RR_TARGET:g}R", +float(RR_TARGET) if not act.get("partial_taken") else +(PARTIAL_FRACTION * PARTIAL_R + (1 - PARTIAL_FRACTION) * RR_TARGET), price)
+        return
+    if act["dir"] == -1 and price <= float(act["tp"]):
+        close_active_signal(f"цель {RR_TARGET:g}R", +float(RR_TARGET) if not act.get("partial_taken") else +(PARTIAL_FRACTION * PARTIAL_R + (1 - PARTIAL_FRACTION) * RR_TARGET), price)
+        return
+
+    # 4) trail после partial
+    if TRAIL_AFTER_PARTIAL and act.get("partial_taken"):
+        try:
+            df = fetch_df(ex, act["symbol"], "15m", limit=30)
+            atr = float(df["atr"].iloc[-1]) if len(df) else 0
+            if atr > 0:
+                if act["dir"] == 1:
+                    trail = price - TRAIL_ATR_MULT * atr
+                    if trail > float(act["stop"]):
+                        act["stop"] = trail
+                else:
+                    trail = price + TRAIL_ATR_MULT * atr
+                    if trail < float(act["stop"]):
+                        act["stop"] = trail
+        except Exception as e:
+            log("trail:", str(e)[:80])
+
+    # 5) auto-close при развороте H1
+    if AUTO_CLOSE_H1:
+        try:
+            df_h1 = fetch_df(ex, act["symbol"], "1h", limit=80)
+            tr = h1_trend(df_h1)
+            if tr != 0 and tr != act["dir"] and cur_r < 0.3:
+                close_active_signal("разворот H1", cur_r, price)
+                return
+            if tr != 0 and tr != act["dir"] and act.get("partial_taken"):
+                # после partial тоже закрываем остаток против тренда
+                close_active_signal("разворот H1 (остаток)", max(cur_r, 0.0), price)
+                return
+        except Exception as e:
+            log("H1 auto-close:", str(e)[:80])
+
+    # 6) soft alerts
     health = evaluate_position_health(ex, act, price)
     act["status"] = health["action"]
-
     if health["action"] in ("danger", "close_suggest"):
+        # при AUTO_TRADE + close_suggest — закрываем
+        if AUTO_TRADE and TRADE_ENABLED and health["action"] == "close_suggest":
+            close_active_signal("auto: опасность", cur_r, price)
+            return
         send_management_alert(act, health, price)
 
 
@@ -2667,6 +2919,237 @@ def scan_liquidity(ex, symbols: list[str]) -> list[tuple]:
 
 
 # ----------------------------- сканирование -----------------------------
+# ----------------------------- Backtest engine -----------------------------
+def _day_pct_from_df(df_h1: pd.DataFrame, i: int) -> float | None:
+    """Приблизительный % дня: close vs close ~24h назад (24 H1 bars)."""
+    if i < 24:
+        return None
+    c0 = float(df_h1["close"].iloc[i - 24])
+    c1 = float(df_h1["close"].iloc[i])
+    if c0 <= 0:
+        return None
+    return (c1 - c0) / c0 * 100.0
+
+
+def _btc_change_at(df_btc: pd.DataFrame | None, ts: int) -> dict:
+    if df_btc is None or len(df_btc) < BTC_STORM_BARS + 1:
+        return {"ok": False, "change": 0.0, "storm": False}
+    # ближайший индекс по времени
+    times = df_btc["ts"].values
+    idx = int(np.searchsorted(times, ts, side="right") - 1)
+    if idx < BTC_STORM_BARS:
+        return {"ok": False, "change": 0.0, "storm": False}
+    c0 = float(df_btc["close"].iloc[idx - BTC_STORM_BARS])
+    c1 = float(df_btc["close"].iloc[idx])
+    if c0 <= 0:
+        return {"ok": False, "change": 0.0, "storm": False}
+    ch = (c1 - c0) / c0 * 100.0
+    return {"ok": True, "change": ch, "storm": abs(ch) >= BTC_STORM_PCT, "dir": 1 if ch > 0 else -1}
+
+
+def run_backtest(ex, symbol: str, params: dict | None = None) -> dict:
+    """
+    Бэктест на правилах бота.
+    params перекрывает env (для /backtest ETH rr=1.5).
+    """
+    p = {
+        "bars_h1": BT_BARS_H1,
+        "bars_m15": BT_BARS_M15,
+        "warmup": BT_WARMUP,
+        "max_hold": BT_MAX_HOLD_BARS,
+        "rr": BT_RR,
+        "fee_bps": BT_FEE_BPS,
+        "slip_bps": BT_SLIP_BPS,
+        "use_smc": BT_USE_SMC and SMC_ENABLED,
+        "use_btc": BT_USE_BTC and BTC_FILTER,
+        "use_day": BT_USE_DAY,
+        "one_pos": BT_ONE_POSITION,
+    }
+    if params:
+        p.update({k: v for k, v in params.items() if v is not None})
+
+    try:
+        df_h1 = fetch_df(ex, symbol, "1h", limit=int(p["bars_h1"]))
+        df_m15 = fetch_df(ex, symbol, "15m", limit=int(p["bars_m15"]))
+    except Exception as e:
+        return {"ok": False, "msg": f"Данные: {e}"}
+
+    warm = int(p["warmup"])
+    if len(df_h1) < 60 or len(df_m15) < warm + 20:
+        return {"ok": False, "msg": f"Мало истории (M15={len(df_m15)}, нужно >{warm + 20})"}
+
+    df_btc = None
+    if p["use_btc"]:
+        try:
+            df_btc = fetch_df(ex, "BTC/USDT:USDT", "1h", limit=int(p["bars_h1"]))
+        except Exception:
+            try:
+                df_btc = fetch_df(ex, "BTC/USDT", "1h", limit=int(p["bars_h1"]))
+            except Exception:
+                pass
+
+    rr = float(p["rr"])
+    fee_r_frac = (float(p["fee_bps"]) + float(p["slip_bps"])) / 10000.0  # от notional; переведём в R позже
+    trades = []
+    i = warm
+    while i < len(df_m15) - 2:
+        m15 = df_m15.iloc[: i + 1]
+        ts = int(m15["ts"].iloc[-1])
+        h1_idx = int(np.searchsorted(df_h1["ts"].values, ts, side="right") - 1)
+        if h1_idx < 55:
+            i += 1
+            continue
+        h1 = df_h1.iloc[: h1_idx + 1]
+
+        trend = h1_trend(h1)
+        if trend == 0:
+            i += 1
+            continue
+
+        if p["use_day"]:
+            day_pct = _day_pct_from_df(h1, h1_idx)
+            if not day_bias_ok(trend, day_pct):
+                i += 1
+                continue
+
+        if p["use_btc"]:
+            btc = _btc_change_at(df_btc, ts)
+            if not btc_filter_allows(trend, symbol, btc):
+                i += 1
+                continue
+
+        if p["use_smc"]:
+            smc_h1 = analyze_smc(h1)
+            smc_m15 = analyze_smc(m15)
+            smc = {
+                **smc_m15,
+                "bias": smc_h1.get("bias", 0),
+                "last_event": smc_h1.get("last_event"),
+                "event_dir": smc_h1.get("event_dir", 0),
+                "bos_ok_long": smc_h1.get("bos_ok_long"),
+                "bos_ok_short": smc_h1.get("bos_ok_short"),
+                "zone_ok_long": smc_m15.get("zone_ok_long"),
+                "zone_ok_short": smc_m15.get("zone_ok_short"),
+            }
+            if not smc_allows(trend, smc):
+                i += 1
+                continue
+
+        sig = find_pullback_signal(m15, trend)
+        if not sig:
+            i += 1
+            continue
+
+        entry = float(sig["entry"])
+        stop = float(sig["stop"])
+        risk = abs(entry - stop)
+        if risk <= 0:
+            i += 1
+            continue
+        # TP по параметру BT_RR (может отличаться от сигнального)
+        direction = int(sig["dir"])
+        if direction == 1:
+            tp = entry + rr * risk
+        else:
+            tp = entry - rr * risk
+
+        # издержки в долях R: (fee+slip)*entry / risk ≈ bps * entry / risk
+        cost_r = (float(p["fee_bps"]) + float(p["slip_bps"])) / 10000.0 * entry / risk
+
+        exit_price = None
+        exit_reason = "timeout"
+        pnl_r = 0.0
+        j_exit = min(i + 1 + int(p["max_hold"]), len(df_m15) - 1)
+        for j in range(i + 1, j_exit + 1):
+            hi = float(df_m15["high"].iloc[j])
+            lo = float(df_m15["low"].iloc[j])
+            if direction == 1:
+                if lo <= stop:
+                    exit_price, exit_reason, pnl_r, j_exit = stop, "стоп", -1.0, j
+                    break
+                if hi >= tp:
+                    exit_price, exit_reason, pnl_r, j_exit = tp, f"цель {rr:g}R", rr, j
+                    break
+            else:
+                if hi >= stop:
+                    exit_price, exit_reason, pnl_r, j_exit = stop, "стоп", -1.0, j
+                    break
+                if lo <= tp:
+                    exit_price, exit_reason, pnl_r, j_exit = tp, f"цель {rr:g}R", rr, j
+                    break
+        if exit_price is None:
+            exit_price = float(df_m15["close"].iloc[j_exit])
+            if direction == 1:
+                pnl_r = (exit_price - entry) / risk
+            else:
+                pnl_r = (entry - exit_price) / risk
+            exit_reason = "timeout"
+
+        pnl_r = float(pnl_r) - cost_r
+        trades.append({
+            "symbol": symbol,
+            "side": sig["side"],
+            "entry": entry,
+            "exit": exit_price,
+            "pnl_r": round(pnl_r, 3),
+            "reason": exit_reason,
+            "ts": ts,
+            "cost_r": round(cost_r, 3),
+            "traded": False,
+        })
+        if p["one_pos"]:
+            i = j_exit + 1
+        else:
+            i += 1
+
+    st = calc_stats(trades)
+    return {
+        "ok": True,
+        "symbol": symbol,
+        "trades": trades,
+        "stats": st,
+        "bars_m15": len(df_m15),
+        "bars_h1": len(df_h1),
+        "params": p,
+    }
+
+
+def fmt_backtest(res: dict) -> str:
+    if not res.get("ok"):
+        return f"Бэктест ошибка: {res.get('msg')}"
+    st = res["stats"]
+    p = res.get("params") or {}
+    sym = res["symbol"].replace(":USDT", "")
+    flags = []
+    flags.append("day" if p.get("use_day") else "no-day")
+    flags.append("BTC" if p.get("use_btc") else "no-BTC")
+    flags.append("SMC" if p.get("use_smc") else "no-SMC")
+    flags.append(f"RR={p.get('rr', BT_RR):g}")
+    flags.append(f"hold≤{p.get('max_hold', BT_MAX_HOLD_BARS)}")
+    lines = [
+        f"📊 Бэктест · {sym}",
+        "━" * 28,
+        f"История: H1 {res['bars_h1']} · M15 {res['bars_m15']} баров",
+        f"Фильтры: {' · '.join(flags)}",
+        f"Издержки: fee {p.get('fee_bps', BT_FEE_BPS):g} + slip {p.get('slip_bps', BT_SLIP_BPS):g} bps",
+        f"Сделок: {st['n']}  (W {st['wins']} / L {st['losses']} / BE {st['be']})",
+        f"Winrate: {st['winrate']:.1f}%",
+        f"Сумма R: {st['sum_r']:+.2f}R",
+        f"Avg R: {st['avg_r']:+.3f}R",
+        f"Expectancy: {st['expectancy']:+.3f}R",
+        f"PF: {st['pf']:.2f}",
+        f"Max DD: {st['max_dd_r']:.2f}R",
+        "",
+        "OBI/L2 на истории нет. Не обещание live.",
+    ]
+    if st["n"] and res["trades"]:
+        lines.append("")
+        lines.append("Последние 5:")
+        for t in res["trades"][-5:]:
+            lines.append(f"  {t['side']} {t['pnl_r']:+.2f}R · {t['reason']}")
+    return "\n".join(lines)
+
+
 def scan_once(ex, symbols: list[str]) -> list[dict]:
     reset_daily_if_needed()
 
@@ -2686,6 +3169,11 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
     errors = 0
     skipped_day = 0
     skipped_obi = 0
+    skipped_btc = 0
+    btc_ctx = fetch_btc_context(ex) if BTC_FILTER else {"ok": False}
+    if btc_ctx.get("ok") and btc_ctx.get("storm"):
+        log(f"BTC storm: {btc_ctx['change']:+.2f}% / {BTC_STORM_BARS}H")
+
     for symbol in symbols:
         try:
             df_h1 = fetch_df(ex, symbol, "1h", limit=100)
@@ -2703,6 +3191,19 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         if not day_bias_ok(trend, day_pct):
             skipped_day += 1
             continue  # слив → не лонг; памп → не шорт
+
+        if not btc_filter_allows(trend, symbol, btc_ctx):
+            skipped_btc += 1
+            continue
+
+        # кулдаун символа после стопа
+        cd_until = SYMBOL_COOLDOWN.get(symbol, 0)
+        if cd_until and time.time() < cd_until:
+            continue
+
+        # окно funding
+        if funding_blocked_now():
+            continue
 
         sig = find_pullback_signal(df_m15, trend)
         if sig is None:
@@ -2755,6 +3256,8 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         log(f"Много ошибок данных: {errors}/{len(symbols)}")
     if skipped_day:
         log(f"Отсеяно по дневному контексту: {skipped_day}")
+    if skipped_btc:
+        log(f"Отсеяно по BTC-фильтру: {skipped_btc}")
     if skipped_obi:
         log(f"Отсеяно фильтрами (SMC/OBI): {skipped_obi}")
 
@@ -3184,6 +3687,51 @@ def handle_command(text: str):
 
     if cmd in ("/stats", "статистика", "Статистика"):
         send_telegram(_stats_text(), reply_markup=main_menu_keyboard())
+        return
+
+    if cmd in ("/backtest", "бэктест", "Бэктест") or raw.lower().startswith("/backtest"):
+        # /backtest ETH
+        # /backtest SOL rr=1.5 smc=0 btc=1 day=1 hold=64
+        parts = raw.split()
+        sym = BT_DEFAULT_SYMBOL
+        override = {}
+        for tok in parts[1:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                k = k.strip().lower()
+                v = v.strip()
+                if k in ("rr",):
+                    override["rr"] = float(v)
+                elif k in ("hold", "max_hold"):
+                    override["max_hold"] = int(v)
+                elif k in ("smc", "use_smc"):
+                    override["use_smc"] = v in ("1", "true", "yes", "on")
+                elif k in ("btc", "use_btc"):
+                    override["use_btc"] = v in ("1", "true", "yes", "on")
+                elif k in ("day", "use_day"):
+                    override["use_day"] = v in ("1", "true", "yes", "on")
+                elif k in ("fee", "fee_bps"):
+                    override["fee_bps"] = float(v)
+                elif k in ("slip", "slip_bps"):
+                    override["slip_bps"] = float(v)
+                elif k in ("bars", "m15"):
+                    override["bars_m15"] = int(v)
+                elif k in ("h1",):
+                    override["bars_h1"] = int(v)
+            else:
+                s = tok.upper().replace("USDT", "").replace("/", "").replace(":", "")
+                if s.isalpha() or s.isalnum():
+                    sym = f"{s}/USDT:USDT"
+        send_telegram(f"⏳ Бэктест {sym}… 30–120 сек", reply_markup=main_menu_keyboard())
+        try:
+            pub = getattr(ccxt, EXCHANGE)({
+                "enableRateLimit": True,
+                "options": {"defaultType": "swap"},
+            })
+            res = run_backtest(pub, sym, params=override or None)
+            send_telegram(fmt_backtest(res), reply_markup=main_menu_keyboard())
+        except Exception as e:
+            send_telegram(f"Бэктест ошибка: {e}", reply_markup=main_menu_keyboard())
         return
 
     if cmd in ("я вышел", "Я вышел"):
