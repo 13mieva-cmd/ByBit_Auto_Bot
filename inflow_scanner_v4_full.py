@@ -174,7 +174,7 @@ LEARN_SYMBOL_COOLDOWN_MULT = float(os.getenv("LEARN_SYMBOL_COOLDOWN_MULT", "2.5"
 
 # Режим качества (меньше сделок, выше уверенность)
 QUALITY_MODE = os.getenv("QUALITY_MODE", "1").strip() == "1"
-QUALITY_MIN_SCORE = float(os.getenv("QUALITY_MIN_SCORE", "3"))   # минимум баллов из 5
+QUALITY_MIN_SCORE = float(os.getenv("QUALITY_MIN_SCORE", "2"))   # минимум баллов из 5
 QUALITY_REQUIRE_TAKER = os.getenv("QUALITY_REQUIRE_TAKER", "1").strip() == "1"
 QUALITY_REQUIRE_FUNDING = os.getenv("QUALITY_REQUIRE_FUNDING", "1").strip() == "1"
 QUALITY_REQUIRE_SMC = os.getenv("QUALITY_REQUIRE_SMC", "1").strip() == "1"
@@ -188,7 +188,7 @@ AUTO_RESUME_EXPECTANCY = float(os.getenv("AUTO_RESUME_EXPECTANCY", "0.0"))
 AUTO_PAUSED = False  # runtime flag
 
 # Hyperliquid whale filter
-WHALE_FILTER = os.getenv("WHALE_FILTER", "1").strip() == "1"
+WHALE_FILTER = os.getenv("WHALE_FILTER", "0").strip() == "1"
 WHALE_WALLETS = [
     "0x7fdafde5cfb5465924316eced2d3715494c517d1",  # BobbyBigSize
     "0xdf954bbe619273a56e0cfa90dad8382195dc7d72",  # large account
@@ -202,11 +202,11 @@ WHALE_WALLETS = [
 WHALE_MIN_SIZE_USD = float(os.getenv("WHALE_MIN_SIZE_USD", "500000"))
 
 # Liquidation magnet
-LIQ_MAGNET = os.getenv("LIQ_MAGNET", "1").strip() == "1"
+LIQ_MAGNET = os.getenv("LIQ_MAGNET", "0").strip() == "1"
 LIQ_MAGNET_DIST_ATR = float(os.getenv("LIQ_MAGNET_DIST_ATR", "1.2"))  # если кластер ближе — осторожно
 
 # Spot vs Perps CVD
-SPOT_CVD_FILTER = os.getenv("SPOT_CVD_FILTER", "1").strip() == "1"
+SPOT_CVD_FILTER = os.getenv("SPOT_CVD_FILTER", "0").strip() == "1"
 
 # Time of day
 TOD_FILTER = os.getenv("TOD_FILTER", "1").strip() == "1"
@@ -214,7 +214,7 @@ TOD_BOOST_HOUR = int(os.getenv("TOD_BOOST_HOUR", "15"))  # UTC, US open window
 TOD_BOOST_WINDOW = int(os.getenv("TOD_BOOST_WINDOW", "2"))  # ± часов
 
 # OI delta stricter
-OI_DELTA_STRICT = os.getenv("OI_DELTA_STRICT", "1").strip() == "1"
+OI_DELTA_STRICT = os.getenv("OI_DELTA_STRICT", "0").strip() == "1"
 FUNDING_FILTER = os.getenv("FUNDING_FILTER", "1").strip() == "1"
 FUNDING_BLOCK_MIN = int(os.getenv("FUNDING_BLOCK_MIN", "10"))  # ±минут вокруг :00 UTC 8h
 SYNC_POSITION = os.getenv("SYNC_POSITION", "1").strip() == "1"
@@ -3723,7 +3723,8 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
     if skipped_btc:
         log(f"Отсеяно по BTC-фильтру: {skipped_btc}")
     if skipped_obi:
-        log(f"Отсеяно фильтрами (SMC/OBI): {skipped_obi}")
+        log(f"Отсеяно фильтрами: {skipped_obi}")
+    log(f"Scan done. Signals: {len(signals)} | skipped_filters: {skipped_obi}")
 
     if found:
         def rank(s):
