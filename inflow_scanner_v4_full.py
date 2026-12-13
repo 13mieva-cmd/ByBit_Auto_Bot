@@ -2784,6 +2784,9 @@ def fmt_signal(sig: dict) -> str:
         f"{micro_txt}\n"
         f"Funding: {sig.get('funding') or 'н/д'} | ΔOI: {sig.get('oi_delta') or 'н/д'}% | Taker: {sig.get('taker_ratio') or 'н/д'}\n"
         f"Качество: {sig.get('quality', '—')}/5\n"
+        f"{'⚠️ Киты против' if sig.get('whale_warn') else ''}\n"
+        f"{'⚠️ Liq-кластер против' if sig.get('liq_warn') else ''}\n"
+        f"{'⚠️ Спот не подтверждает' if sig.get('spot_warn') else ''}\n"
         f"\n"
         f"📐  Логика входа\n"
         f"• {trend_txt}\n"
@@ -3641,29 +3644,26 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
             skipped_obi += 1
             continue
 
-        # Whale bias (Hyperliquid)
+        # Whale bias — только в карточку, не режет
         if WHALE_FILTER:
             base = symbol.split("/")[0]
             wb = get_whale_bias(base)
-            if wb["bias"] != 0 and wb["bias"] != trend:
-                skipped_obi += 1
-                continue
             sig["whale_bias"] = wb
+            if wb["bias"] != 0 and wb["bias"] != trend:
+                sig["whale_warn"] = True
 
-        # Liquidation magnet
+        # Liquidation magnet — только инфо
         if LIQ_MAGNET:
             last = float(df_m15["close"].iloc[-1])
             atr_v = float(df_m15["atr"].iloc[-1] or 0)
             lb = get_liq_magnet_bias(ex, symbol, last, atr_v)
-            if lb != 0 and lb != trend:
-                skipped_obi += 1
-                continue
             sig["liq_bias"] = lb
+            if lb != 0 and lb != trend:
+                sig["liq_warn"] = True
 
-        # Spot vs Perps
-        if not spot_vs_perps_ok(ex, symbol, trend):
-            skipped_obi += 1
-            continue
+        # Spot vs Perps — только предупреждение
+        if SPOT_CVD_FILTER and not spot_vs_perps_ok(ex, symbol, trend):
+            sig["spot_warn"] = True
 
         # Time-of-day quality boost
         sig["tod_boost"] = tod_quality_boost()
