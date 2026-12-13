@@ -58,7 +58,7 @@ PORT = int(os.getenv("PORT", "10000"))
 
 # Вселенная: ликвидные + активные (ходят) USDT-перпетуалы
 MIN_VOLUME = float(os.getenv("MIN_VOLUME", "10000000"))    # 10 млн USDT суточный объём
-TOP_N = int(os.getenv("TOP_N", "300"))                     # до 300 пар
+TOP_N = int(os.getenv("TOP_N", "400"))                     # до 300 пар
 MIN_CHANGE_PCT = float(os.getenv("MIN_CHANGE_PCT", "1.5")) # мин. |Δ| за 24ч, % — монета «в игре»
 MIN_ATR_PCT = float(os.getenv("MIN_ATR_PCT", "0.35"))      # мин. ATR%/close на M15
 # Дневной контекст: не лонгуем сливы, не шортим сильный памп против дня
@@ -71,6 +71,7 @@ ATR_STOP_MULT = 0.15
 RR_TARGET = 2.0
 ACTIVE_HOURS = 18
 PRICE_CHECK_SEC = 90
+SCAN_EVERY_SEC = int(os.getenv("SCAN_EVERY_SEC", "120"))  # скан каждые 2 минуты
 PENDING_TTL_SEC = 45 * 60   # сигнал без «Открыть» живёт 45 мин
 
 # Фильтры ложных пробоев (false breakout)
@@ -3724,7 +3725,7 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         log(f"Отсеяно по BTC-фильтру: {skipped_btc}")
     if skipped_obi:
         log(f"Отсеяно фильтрами: {skipped_obi}")
-    log(f"Scan done. Signals: {len(signals)} | skipped_filters: {skipped_obi}")
+    log(f"Scan done. Signals: {len(found)} | skipped_filters: {skipped_obi}")
 
     if found:
         def rank(s):
@@ -3923,8 +3924,9 @@ def scanner_loop():
                 pass
             symbols = []  # принудительно обновим список на следующем круге
 
-        sleep_sec = min(seconds_to_next_close(), PRICE_CHECK_SEC)
-        time.sleep(max(5, sleep_sec))
+        # Постоянный скан 24/7
+        sleep_sec = SCAN_EVERY_SEC
+        time.sleep(max(30, sleep_sec))
 
 
 # ----------------------------- команды Telegram -----------------------------
