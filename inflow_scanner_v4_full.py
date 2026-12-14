@@ -2765,7 +2765,16 @@ def fmt_signal(sig: dict) -> str:
     fund = sig.get("funding")
     fund_txt = ""
     if fund is not None:
-        fund_txt = f"\n💰 Funding: {fund*100:+.3f}% за 8ч | Swing H: {sig.get('swing_high',0):.4f} | L: {sig.get('swing_low',0):.4f}"
+        fund_txt = f"\n💰 Bybit: {fund*100:+.3f}% за 8ч"
+        cmp = sig.get("funding_cmp") or {}
+        parts = []
+        for name in ("binance", "okx", "gate", "bingx"):
+            v = cmp.get(name)
+            if v is not None:
+                parts.append(f"{name.capitalize()}: {v*100:+.3f}%")
+        if parts:
+            fund_txt += " | " + " | ".join(parts)
+        fund_txt += f" | Swing H: {sig.get('swing_high',0):.4f} | L: {sig.get('swing_low',0):.4f}"
 
     micro_txt = fmt_microstructure(sig.get("micro"))
     obi_txt = micro_txt  # для совместимости с блоком логики
@@ -3590,6 +3599,70 @@ def get_whale_bias(symbol_base: str) -> dict:
     return {"long": long_usd, "short": short_usd, "bias": bias}
 
 
+
+def compare_funding(symbol: str) -> dict:
+    """Сравнить funding на Bybit, Binance, OKX, Gate, BingX."""
+    result = {"bybit": None, "binance": None, "okx": None, "gate": None, "bingx": None}
+    exchanges = {
+        "bybit": "bybit",
+        "binance": "binanceusdm",
+        "okx": "okx",
+        "gate": "gate",
+        "bingx": "bingx",
+    }
+    for name, ex_id in exchanges.items():
+        try:
+            ex = ccxt_create(ex_id)
+            fr = ex.fetch_funding_rate(symbol)
+            result[name] = float(fr.get("fundingRate") or fr.get("funding_rate") or 0)
+        except Exception:
+            result[name] = None
+    return result
+
+def ccxt_create(ex_id: str):
+    import ccxt
+    if ex_id == "bybit":
+        return ccxt.bybit({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+    if ex_id == "binanceusdm":
+        return ccxt.binanceusdm({"enableRateLimit": True})
+    if ex_id == "okx":
+        return ccxt.okx({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+    if ex_id == "gate":
+        return ccxt.gate({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+    if ex_id == "bingx":
+        return ccxt.bingx({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+    return ccxt.bybit({"enableRateLimit": True})
+
+
+def best_funding_spreads(symbols: list[str], top: int = 5) -> list[dict]:
+    """Топ пар с самым большим спредом funding между биржами."""
+    rows = []
+    for symbol in symbols[:40]:
+        try:
+            cmp = compare_funding(symbol)
+            rates = {k: v for k, v in cmp.items() if v is not None}
+            if len(rates) < 2:
+                continue
+            hi = max(rates.values())
+            lo = min(rates.values())
+            spread = hi - lo
+            if spread < 0.0003:
+                continue
+            hi_ex = max(rates, key=rates.get)
+            lo_ex = min(rates, key=rates.get)
+            rows.append({
+                "symbol": symbol,
+                "spread": spread,
+                "high_ex": hi_ex,
+                "high": hi,
+                "low_ex": lo_ex,
+                "low": lo,
+            })
+        except Exception:
+            continue
+    rows.sort(key=lambda x: x["spread"], reverse=True)
+    return rows[:top]
+
 def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
     """Скан экстремального funding: толпа в лонгах/шортах → сигнал против."""
     out = []
@@ -3599,6 +3672,7 @@ def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
             rate = float(fr.get("fundingRate") or fr.get("funding_rate") or 0)
             if abs(rate) < FUNDING_EXTREME:
                 continue
+            cmp = compare_funding(symbol)
             # толпа в лонгах (rate > 0) → ищем шорт; в шортах → лонг
             side = "short" if rate > 0 else "long"
             ticker = ex.fetch_ticker(symbol)
@@ -3629,6 +3703,7 @@ def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
                 "stop": stop,
                 "tp": tp,
                 "funding": rate,
+                "funding_cmp": cmp,
                 "reason": f"Funding extreme {rate*100:.3f}% → {side.upper()}", "bars": 0, "day_pct": None,
                 "ts": int(time.time()),
                 "score": 4,
@@ -3907,6 +3982,21 @@ def scanner_loop():
             STATE["scans"] += 1
             STATE["last_scan"] = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
             log(f"Скан #{STATE['scans']}: пар {len(symbols)}, найдено {len(signals)}")
+
+            # топ спредов раз в несколько сканов
+            if STATE.get("scans", 0) % 5 == 0:
+                try:
+                    spreads = best_funding_spreads(symbols, 5)
+                    if spreads:
+                        lines = ["📊 Топ спредов funding:"]
+                        for r in spreads:
+                            base = r["symbol"].split("/")[0]
+                            lines.append(
+                                f"{base}: {r['spread']*100:.3f}% | short {r['high_ex']} / long {r['low_ex']}"
+                            )
+                        send_text("\n".join(lines))
+                except Exception:
+                    pass
 
             for s in signals:
                 key = (s["symbol"], s["side"], s["ts"])
