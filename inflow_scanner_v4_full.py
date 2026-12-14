@@ -59,8 +59,13 @@ PORT = int(os.getenv("PORT", "10000"))
 # Вселенная: ликвидные + активные (ходят) USDT-перпетуалы
 MIN_VOLUME = float(os.getenv("MIN_VOLUME", "10000000"))    # 10 млн USDT суточный объём
 TOP_N = int(os.getenv("TOP_N", "400"))                     # до 300 пар
-MIN_CHANGE_PCT = float(os.getenv("MIN_CHANGE_PCT", "1.5")) # мин. |Δ| за 24ч, % — монета «в игре»
-MIN_ATR_PCT = float(os.getenv("MIN_ATR_PCT", "0.35"))      # мин. ATR%/close на M15
+MIN_CHANGE_PCT = float(os.getenv("MIN_CHANGE_PCT", "0.8")) # мин. |Δ| за 24ч, % — монета «в игре»
+MIN_ATR_PCT = float(os.getenv("MIN_ATR_PCT", "0.20"))      # мин. ATR%/close на M15
+ADX_MIN = float(os.getenv("ADX_MIN", "18"))  # не торговать боковик
+FUNDING_EXTREME = float(os.getenv("FUNDING_EXTREME", "0.0010"))  # 0.10% за 8ч — толпа перегрета
+FUNDING_SCAN_ONLY = os.getenv("FUNDING_SCAN_ONLY", "1").lower() in ("1", "true", "yes", "on")
+FUNDING_EXIT = float(os.getenv("FUNDING_EXIT", "0.0003"))  # выход когда |funding| < 0.03%
+
 # Дневной контекст: не лонгуем сливы, не шортим сильный памп против дня
 LONG_MIN_DAY_PCT = float(os.getenv("LONG_MIN_DAY_PCT", "0.0"))   # лонг только если день ≥ 0%
 SHORT_MAX_DAY_PCT = float(os.getenv("SHORT_MAX_DAY_PCT", "0.0")) # шорт только если день ≤ 0%
@@ -98,20 +103,20 @@ EARLY_COOLDOWN_HOURS = float(os.getenv("EARLY_COOLDOWN_HOURS", "3"))
 EARLY_MAX_PER_SCAN = int(os.getenv("EARLY_MAX_PER_SCAN", "3"))
 
 # Order Book Imbalance (стакан)
-OBI_ENABLED = os.getenv("OBI_ENABLED", "1").strip() == "1"
+OBI_ENABLED = os.getenv("OBI_ENABLED", "0").strip() == "1"
 OBI_LEVELS = int(os.getenv("OBI_LEVELS", "15"))
 OBI_MIN_LONG = float(os.getenv("OBI_MIN_LONG", "0.12"))     # лонг: биды сильнее
 OBI_MAX_SHORT = float(os.getenv("OBI_MAX_SHORT", "-0.12"))  # шорт: аски сильнее
 OBI_SOFT = os.getenv("OBI_SOFT", "0").strip() == "1"        # 1 = только в карточку
 
 # Funding + Open Interest filter (crowding)
-FUNDING_OI_ENABLED = os.getenv("FUNDING_OI_ENABLED", "1").strip() == "1"
+FUNDING_OI_ENABLED = os.getenv("FUNDING_OI_ENABLED", "0").strip() == "1"
 FUNDING_MAX_ABS = float(os.getenv("FUNDING_MAX_ABS", "0.0008"))   # ~0.08% — не входить в перегрев
 OI_DELTA_MIN_PCT = float(os.getenv("OI_DELTA_MIN_PCT", "-2.0"))  # OI не должен сильно падать
 OI_DELTA_LOOKBACK = int(os.getenv("OI_DELTA_LOOKBACK", "3"))      # последние N часовых свечей
 
 # Hard Taker / CVD gate
-TAKER_GATE_ENABLED = os.getenv("TAKER_GATE_ENABLED", "1").strip() == "1"
+TAKER_GATE_ENABLED = os.getenv("TAKER_GATE_ENABLED", "0").strip() == "1"
 TAKER_MIN_LONG = float(os.getenv("TAKER_MIN_LONG", "0.52"))       # доля taker-buy для лонга
 TAKER_MAX_SHORT = float(os.getenv("TAKER_MAX_SHORT", "0.48"))     # для шорта
 TAKER_LOOKBACK_MIN = int(os.getenv("TAKER_LOOKBACK_MIN", "30"))   # минут истории сделок
@@ -130,8 +135,8 @@ L2_LIMIT_TIMEOUT_SEC = float(os.getenv("L2_LIMIT_TIMEOUT_SEC", "12"))
 SMC_ENABLED = os.getenv("SMC_ENABLED", "1").strip() == "1"
 SMC_SWING_LEFT = int(os.getenv("SMC_SWING_LEFT", "5"))      # окно свинга влево
 SMC_SWING_RIGHT = int(os.getenv("SMC_SWING_RIGHT", "5"))    # вправо (длиннее «3 свечи»)
-SMC_REQUIRE_BOS = os.getenv("SMC_REQUIRE_BOS", "1").strip() == "1"
-SMC_REQUIRE_ZONE = os.getenv("SMC_REQUIRE_ZONE", "1").strip() == "1"  # OB или FVG или OTE
+SMC_REQUIRE_BOS = os.getenv("SMC_REQUIRE_BOS", "0").strip() == "1"
+SMC_REQUIRE_ZONE = os.getenv("SMC_REQUIRE_ZONE", "0").strip() == "1"  # OB или FVG или OTE
 SMC_OTE_LO = float(os.getenv("SMC_OTE_LO", "0.62"))
 SMC_OTE_HI = float(os.getenv("SMC_OTE_HI", "0.79"))
 
@@ -174,14 +179,14 @@ LEARN_BAD_EXPECTANCY = float(os.getenv("LEARN_BAD_EXPECTANCY", "-0.15"))  # ни
 LEARN_SYMBOL_COOLDOWN_MULT = float(os.getenv("LEARN_SYMBOL_COOLDOWN_MULT", "2.5"))  # множитель кулдауна плохим монетам
 
 # Режим качества (меньше сделок, выше уверенность)
-QUALITY_MODE = os.getenv("QUALITY_MODE", "1").strip() == "1"
+QUALITY_MODE = os.getenv("QUALITY_MODE", "0").strip() == "1"
 QUALITY_MIN_SCORE = float(os.getenv("QUALITY_MIN_SCORE", "2"))   # минимум баллов из 5
 QUALITY_REQUIRE_TAKER = os.getenv("QUALITY_REQUIRE_TAKER", "1").strip() == "1"
 QUALITY_REQUIRE_FUNDING = os.getenv("QUALITY_REQUIRE_FUNDING", "1").strip() == "1"
 QUALITY_REQUIRE_SMC = os.getenv("QUALITY_REQUIRE_SMC", "1").strip() == "1"
 
 # Полная автономия
-AUTO_MODE = os.getenv("AUTO_MODE", "0").strip() == "1"          # 1 = полностью автономно
+AUTO_MODE = os.getenv("AUTO_MODE", "1").strip() == "1"          # 1 = полностью автономно
 AUTO_MIN_QUALITY = float(os.getenv("AUTO_MIN_QUALITY", "4"))    # минимум качества для авто-входа
 AUTO_PAUSE_WINDOW = int(os.getenv("AUTO_PAUSE_WINDOW", "8"))    # смотреть последние N сделок
 AUTO_PAUSE_EXPECTANCY = float(os.getenv("AUTO_PAUSE_EXPECTANCY", "-0.10"))
@@ -223,8 +228,8 @@ SYNC_POSITION = os.getenv("SYNC_POSITION", "1").strip() == "1"
 # Bybit Demo / исполнение (можно переключать кнопками в Telegram)
 BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()
 BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
-TRADE_ENABLED = os.getenv("TRADE_ENABLED", "0").strip() == "1"
-AUTO_TRADE = os.getenv("AUTO_TRADE", "0").strip() == "1"
+TRADE_ENABLED = os.getenv("TRADE_ENABLED", "1").strip() == "1"
+AUTO_TRADE = os.getenv("AUTO_TRADE", "1").strip() == "1"
 BYBIT_DEMO = os.getenv("BYBIT_DEMO", "1").strip() == "1"
 LEVERAGE = int(float(os.getenv("LEVERAGE", "5")))
 MARGIN_MODE = os.getenv("MARGIN_MODE", "isolated").strip()
@@ -422,7 +427,7 @@ def _book_wall(levels: list, side: str, mult: float = 3.0) -> dict | None:
     if best_i < 0:
         return None
     return {
-        "side": side,
+        "side": side.upper(),
         "price": float(levels[best_i][0]),
         "vol": best_v,
         "vs_median": best_v / med,
@@ -723,20 +728,28 @@ def day_bias_ok(side_dir: int, day_pct: float | None) -> bool:
 
 # ----------------------------- логика стратегии -----------------------------
 def h1_trend(df_h1: pd.DataFrame) -> int:
-    """+1 лонг, -1 шорт, 0 — нет тренда."""
-    if len(df_h1) < 10:
+    """Тренд H1: цена vs EMA200 + EMA50 растёт/падает + ADX > порога."""
+    if df_h1 is None or len(df_h1) < 60:
         return 0
-    r = df_h1.iloc[-1]
-    ema50_5ago = df_h1["ema50"].iloc[-6]
-
-    if r.close > r.ema200 and r.ema50 > ema50_5ago:
+    last = df_h1.iloc[-1]
+    adx = last.get("adx")
+    if adx is not None and float(adx) < ADX_MIN:
+        return 0
+    close = last["close"]
+    ema200 = last.get("ema200")
+    ema50 = last.get("ema50")
+    if ema200 is None or ema50 is None or pd.isna(ema200) or pd.isna(ema50):
+        return 0
+    if len(df_h1) < 6:
+        return 0
+    ema50_prev = df_h1["ema50"].iloc[-6]
+    if close > ema200 and ema50 > ema50_prev:
         return 1
-    if r.close < r.ema200 and r.ema50 < ema50_5ago:
+    if close < ema200 and ema50 < ema50_prev:
         return -1
     return 0
 
 
-# ----------------------------- Market Structure / SMC -----------------------------
 def find_swings(df: pd.DataFrame, left: int = 5, right: int = 5) -> tuple[list, list]:
     """
     Свинги с окном left/right (не 3 свечи).
@@ -2503,7 +2516,25 @@ def funding_blocked_now() -> bool:
     return False
 
 
+def check_funding_exit(ex, sig: dict) -> str | None:
+    """Закрыть, если funding нормализовался."""
+    try:
+        fr = ex.fetch_funding_rate(sig["symbol"])
+        rate = float(fr.get("fundingRate") or fr.get("funding_rate") or 0)
+        if abs(rate) < FUNDING_EXIT:
+            return f"Funding нормализовался ({rate*100:+.3f}%)"
+    except Exception:
+        pass
+    return None
+
 def check_active_signal(ex):
+    sig = STATE.get("active_signal") or {}
+    if sig and FUNDING_SCAN_ONLY:
+        reason = check_funding_exit(ex, sig)
+        if reason:
+            close_active_signal(ex, reason)
+            return
+
     """
     Pro management:
       1) sync с биржей
@@ -2731,6 +2762,11 @@ def fmt_signal(sig: dict) -> str:
         day_emoji = "📈" if day_pct >= 0 else "📉"
         day_txt = f"{day_emoji} {day_pct:+.2f}% за 24ч"
 
+    fund = sig.get("funding")
+    fund_txt = ""
+    if fund is not None:
+        fund_txt = f"\n💰 Funding: {fund*100:+.3f}% за 8ч | Swing H: {sig.get('swing_high',0):.4f} | L: {sig.get('swing_low',0):.4f}"
+
     micro_txt = fmt_microstructure(sig.get("micro"))
     obi_txt = micro_txt  # для совместимости с блоком логики
 
@@ -2784,7 +2820,7 @@ def fmt_signal(sig: dict) -> str:
         f"🔬 Микроструктура\n"
         f"{micro_txt}\n"
         f"Funding: {sig.get('funding') or 'н/д'} | ΔOI: {sig.get('oi_delta') or 'н/д'}% | Taker: {sig.get('taker_ratio') or 'н/д'}\n"
-        f"Качество: {sig.get('quality', '—')}/5\n"
+        f"Качество: {sig.get('quality', '—')}/5{fund_txt}\n"
         f"{'⚠️ Киты против' if sig.get('whale_warn') else ''}\n"
         f"{'⚠️ Liq-кластер против' if sig.get('liq_warn') else ''}\n"
         f"{'⚠️ Спот не подтверждает' if sig.get('spot_warn') else ''}\n"
@@ -3554,6 +3590,62 @@ def get_whale_bias(symbol_base: str) -> dict:
     return {"long": long_usd, "short": short_usd, "bias": bias}
 
 
+def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
+    """Скан экстремального funding: толпа в лонгах/шортах → сигнал против."""
+    out = []
+    for symbol in symbols[:80]:
+        try:
+            fr = ex.fetch_funding_rate(symbol)
+            rate = float(fr.get("fundingRate") or fr.get("funding_rate") or 0)
+            if abs(rate) < FUNDING_EXTREME:
+                continue
+            # толпа в лонгах (rate > 0) → ищем шорт; в шортах → лонг
+            side = "short" if rate > 0 else "long"
+            ticker = ex.fetch_ticker(symbol)
+            price = float(ticker.get("last") or ticker.get("close") or 0)
+            if price <= 0:
+                continue
+            # простой ATR-стоп
+            df = fetch_ohlcv(ex, symbol, "15m", 100)
+            if df is None or len(df) < 30:
+                continue
+            atr = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else price * 0.012
+            # уровни: недавние свинг high/low
+            look = df.tail(40)
+            swing_high = float(look["high"].max())
+            swing_low = float(look["low"].min())
+            if side == "long":
+                entry = price
+                stop = min(price - atr * 1.4, swing_low - atr * 0.2)
+                tp = price + atr * 2.8
+            else:
+                entry = price
+                stop = max(price + atr * 1.4, swing_high + atr * 0.2)
+                tp = price - atr * 2.8
+            sig = {
+                "symbol": symbol,
+                "side": side,
+                "entry": entry,
+                "stop": stop,
+                "tp": tp,
+                "funding": rate,
+                "reason": f"Funding extreme {rate*100:.3f}% → {side.upper()}", "bars": 0, "day_pct": None,
+                "ts": int(time.time()),
+                "score": 4,
+                "quality": 4,
+                "swing_high": swing_high,
+                "swing_low": swing_low,
+                "atr": atr,
+            }
+            try:
+                sig["chart_path"] = render_signal_chart(df, sig)
+            except Exception:
+                sig["chart_path"] = None
+            out.append(sig)
+        except Exception:
+            continue
+    return out
+
 def scan_once(ex, symbols: list[str]) -> list[dict]:
     if AUTO_MODE and auto_should_pause():
         log("AUTO: пауза (плохая серия)")
@@ -3808,7 +3900,10 @@ def scanner_loop():
                 last_price_check = now
 
             # --- основной скан ---
-            signals = scan_once(ex, symbols)
+            if FUNDING_SCAN_ONLY:
+                signals = scan_funding_extremes(ex, symbols)
+            else:
+                signals = scan_once(ex, symbols)
             STATE["scans"] += 1
             STATE["last_scan"] = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
             log(f"Скан #{STATE['scans']}: пар {len(symbols)}, найдено {len(signals)}")
