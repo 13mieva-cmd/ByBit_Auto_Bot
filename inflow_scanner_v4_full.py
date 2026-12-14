@@ -98,7 +98,7 @@ LIQ_COOLDOWN_HOURS = float(os.getenv("LIQ_COOLDOWN_HOURS", "6"))
 LIQ_MAX_ALERTS_PER_SCAN = int(os.getenv("LIQ_MAX_ALERTS_PER_SCAN", "2"))
 
 # Ранний алерт «цена подходит» (до основного сигнала)
-EARLY_ENABLED = os.getenv("EARLY_ENABLED", "1").strip() == "1"
+EARLY_ENABLED = os.getenv("EARLY_ENABLED", "0").strip() == "1"
 EARLY_COOLDOWN_HOURS = float(os.getenv("EARLY_COOLDOWN_HOURS", "3"))
 EARLY_MAX_PER_SCAN = int(os.getenv("EARLY_MAX_PER_SCAN", "3"))
 
@@ -4049,7 +4049,7 @@ def scanner_loop():
                         log(f"Сигнал отправлен (ждёт кнопку): {s['symbol']} {s['side']}")
 
             # --- ранние алерты: цена подходит (с графиком) ---
-            if EARLY_ENABLED and not is_signal_active():
+            if EARLY_ENABLED and not FUNDING_SCAN_ONLY and not is_signal_active():
                 try:
                     for sym, early in scan_early_warnings(ex, symbols):
                         text = fmt_early_warning(sym, early, early.get("day_pct"))
