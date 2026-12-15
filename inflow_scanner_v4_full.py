@@ -187,7 +187,7 @@ QUALITY_REQUIRE_SMC = os.getenv("QUALITY_REQUIRE_SMC", "1").strip() == "1"
 
 # Полная автономия
 AUTO_MODE = os.getenv("AUTO_MODE", "1").strip() == "1"          # 1 = полностью автономно
-AUTO_MIN_QUALITY = float(os.getenv("AUTO_MIN_QUALITY", "4"))    # минимум качества для авто-входа
+AUTO_MIN_QUALITY = float(os.getenv("AUTO_MIN_QUALITY", "2"))    # минимум качества для авто-входа
 AUTO_PAUSE_WINDOW = int(os.getenv("AUTO_PAUSE_WINDOW", "8"))    # смотреть последние N сделок
 AUTO_PAUSE_EXPECTANCY = float(os.getenv("AUTO_PAUSE_EXPECTANCY", "-0.10"))
 AUTO_RESUME_EXPECTANCY = float(os.getenv("AUTO_RESUME_EXPECTANCY", "0.0"))
@@ -1716,12 +1716,12 @@ def revalidate_entry(ex, sig: dict) -> tuple[bool, str, float | None]:
         return False, f"ре-валидация: {e}", None
 
 
-def ensure_sl_tp(ex, symbol: str, amount: float, dir_: int, stop: float, tp: float) -> str:
-    """После входа дожимает SL/TP. Возвращает текстовый статус."""
+def ensure_sl_tp(ex, symbol: str, amount: float, dir_: int, stop: float, tp: float):
+    """После входа дожимает SL/TP. Возвращает (ok: bool, note: str). ok=True только если SL подтверждён."""
     notes = []
+    sl_ok = False
     close_side = "sell" if dir_ == 1 else "buy"
     base = {"category": "linear", "positionIdx": 0, "reduceOnly": True}
-    # trading-stop через implicit API если есть
     try:
         if hasattr(ex, "private_post_v5_position_trading_stop"):
             ex.private_post_v5_position_trading_stop({
@@ -1731,7 +1731,7 @@ def ensure_sl_tp(ex, symbol: str, amount: float, dir_: int, stop: float, tp: flo
                 "takeProfit": str(tp),
                 "positionIdx": 0,
             })
-            return "SL/TP выставлены (trading-stop)"
+            return True, "SL/TP выставлены (trading-stop)"
     except Exception as e:
         notes.append(f"trading-stop: {str(e)[:80]}")
     try:
@@ -1740,6 +1740,7 @@ def ensure_sl_tp(ex, symbol: str, amount: float, dir_: int, stop: float, tp: flo
             {**base, "stopLossPrice": float(stop)},
         )
         notes.append("SL ok")
+        sl_ok = True
     except Exception as e:
         notes.append(f"SL fail: {str(e)[:80]}")
     try:
@@ -1750,7 +1751,8 @@ def ensure_sl_tp(ex, symbol: str, amount: float, dir_: int, stop: float, tp: flo
         notes.append("TP ok")
     except Exception as e:
         notes.append(f"TP fail: {str(e)[:80]}")
-    return "; ".join(notes) if notes else "SL/TP не подтверждены"
+    note = "; ".join(notes) if notes else "SL/TP не подтверждены"
+    return sl_ok, note
 
 
 def save_journal():
@@ -2240,11 +2242,8 @@ def close_active_signal(reason: str, pnl_r: float, price: float, skip_exchange: 
             real_r = (float(price) - float(act["entry"])) / risk
         else:
             real_r = (float(act["entry"]) - float(price)) / risk
-        if reason == "стоп":
-            pnl_r = -1.0
-        elif "цель" in reason:
-            pnl_r = float(RR_TARGET)
-        else:
+        # не затираем явно переданный pnl_r (после partial / ручной)
+        if pnl_r is None or (reason not in ("стоп",) and "цель" not in reason and abs(pnl_r) < 0.01):
             pnl_r = round(real_r, 2)
 
     STATE["daily_pnl_r"] += pnl_r
@@ -2532,7 +2531,8 @@ def check_active_signal(ex):
     if sig and FUNDING_SCAN_ONLY:
         reason = check_funding_exit(ex, sig)
         if reason:
-            close_active_signal(ex, reason)
+            px = fetch_last_price(ex, sig["symbol"]) or sig.get("entry") or 0
+            close_active_signal(reason, 0.0, float(px))
             return
 
     """
@@ -3680,7 +3680,7 @@ def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
             if price <= 0:
                 continue
             # простой ATR-стоп
-            df = fetch_ohlcv(ex, symbol, "15m", 100)
+            df = fetch_df(ex, symbol, "15m", 100)
             if df is None or len(df) < 30:
                 continue
             atr = float(df["atr"].iloc[-1]) if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]) else price * 0.012
@@ -3696,18 +3696,24 @@ def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
                 entry = price
                 stop = max(price + atr * 1.4, swing_high + atr * 0.2)
                 tp = price - atr * 2.8
+            side_up = side.upper()
+            risk = abs(entry - stop)
             sig = {
                 "symbol": symbol,
-                "side": side,
+                "side": side_up,
+                "dir": 1 if side == "long" else -1,
                 "entry": entry,
                 "stop": stop,
                 "tp": tp,
+                "risk": risk,
                 "funding": rate,
                 "funding_cmp": cmp,
-                "reason": f"Funding extreme {rate*100:.3f}% → {side.upper()}", "bars": 0, "day_pct": None,
+                "reason": f"Funding extreme {rate*100:.3f}% → {side_up}",
+                "bars": 0,
+                "day_pct": None,
                 "ts": int(time.time()),
-                "score": 4,
-                "quality": 4,
+                "score": 6,
+                "quality": 6,
                 "swing_high": swing_high,
                 "swing_low": swing_low,
                 "atr": atr,
@@ -3803,7 +3809,7 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
             continue
 
         # Quality score
-        q = quality_score(sig, foi, taker_r, None)
+        q = 6.0 if FUNDING_SCAN_ONLY else quality_score(sig, foi, taker_r, None)
         sig["quality"] = q
         if QUALITY_MODE and q < QUALITY_MIN_SCORE:
             skipped_obi += 1
@@ -3994,7 +4000,7 @@ def scanner_loop():
                             lines.append(
                                 f"{base}: {r['spread']*100:.3f}% | short {r['high_ex']} / long {r['low_ex']}"
                             )
-                        send_text("\n".join(lines))
+                        send_telegram("\n".join(lines))
                 except Exception:
                     pass
 
