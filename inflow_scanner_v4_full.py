@@ -672,6 +672,13 @@ def get_universe(
             continue
         if is_symbol_used(sym):
             continue  # ONE_SHOT: монета уже была в работе
+        if SYMBOL_COOLDOWN.get(sym, 0) > time.time():
+            continue  # пауза после отказа / стопа
+        bid_, ask_ = t.get("bid"), t.get("ask")
+        if bid_ and ask_ and float(bid_) > 0 and float(ask_) > 0:
+            _mid = (float(bid_) + float(ask_)) / 2.0
+            if (float(ask_) - float(bid_)) / _mid * 10000.0 > UNIVERSE_MAX_SPREAD_BPS:
+                continue  # спред шире допустимого: вход всё равно отменится на L2
         hi_, lo_, last_ = t.get("high"), t.get("low"), (t.get("last") or t.get("close"))
         rng = None
         if hi_ and lo_ and last_ and float(last_) > 0:
@@ -1686,6 +1693,18 @@ def l2_execution_gate(ex, symbol: str, side_dir: int, amount: float) -> dict:
     # 5) оценка проскальзывания: хватает ли объёма на top levels
     need = float(amount)
     levels = snap["asks"] if side_dir == 1 else snap["bids"]
+    book_total = sum(float(v) for _, v in levels)
+    amount_cap = None
+    if book_total > 0 and need > book_total * L2_MAX_BOOK_FRAC:
+        cap = book_total * L2_MAX_BOOK_FRAC
+        if cap < need * L2_MIN_SIZE_FRAC:
+            return {
+                "ok": False, "mode": "abort", "price": None,
+                "reason": f"L2: мало ликвидности — нужно {need:.4g}, безопасно {cap:.4g} (в стакане {book_total:.4g})",
+                "snap": snap,
+            }
+        amount_cap = cap
+        need = cap  # оценка проскальзывания для урезанного размера
     filled = 0.0
     cost = 0.0
     for px, vol in levels:
@@ -1725,6 +1744,7 @@ def l2_execution_gate(ex, symbol: str, side_dir: int, amount: float) -> dict:
         "snap": snap,
         "avg_px": avg_px,
         "slip_bps": slip_bps,
+        "amount_cap": amount_cap,
     }
 
 
@@ -1941,6 +1961,83 @@ def _used_symbols_text() -> str:
     return "\n".join(lines)
 
 
+# --- Отказы входа: паузы по монете, без спама в Telegram ---
+NOTIFY_FAILS = os.getenv("NOTIFY_FAILS", "0").strip() == "1"          # 1 = писать каждый отказ в Telegram
+FAIL_DIGEST_MIN = float(os.getenv("FAIL_DIGEST_MIN", "180"))          # сводка отказов раз в N минут (0 = нет)
+UNIVERSE_MAX_SPREAD_BPS = float(os.getenv("UNIVERSE_MAX_SPREAD_BPS", str(L2_MAX_SPREAD_BPS)))
+L2_MAX_BOOK_FRAC = float(os.getenv("L2_MAX_BOOK_FRAC", "0.25"))      # макс. доля видимого стакана в одном входе
+L2_MIN_SIZE_FRAC = float(os.getenv("L2_MIN_SIZE_FRAC", "0.4"))       # если после урезания < 40% плана - пропуск
+
+_FAIL_STATS: dict = {"since": time.time(), "n": 0, "by": {}, "coins": set()}
+_ORPHAN_ALERTED: dict = {}
+_LAST_OTHER_ALERT = [0.0]
+# (подстрока причины, ключ, подпись, пауза по монете в минутах)
+_FAIL_RULES = [
+    ("Слишком маленький объём", "minlot", "мелкий лот", 1440),
+    ("Объём = 0", "minlot", "мелкий лот", 1440),
+    ("уже есть позиция", "exists", "позиция уже есть на бирже", 360),
+    ("спред", "spread", "широкий спред", 180),
+    ("тонкий стакан", "thin", "тонкий стакан", 720),
+    ("мало ликвидности", "thin", "тонкий стакан", 720),
+    ("стена", "wall", "стена в стакане", 60),
+    ("OBI", "obi", "перекос стакана", 30),
+    ("Ре-валидация", "reval", "цена ушла от входа", 15),
+    ("Не хватает маржи", "margin", "не хватает маржи", 720),
+    ("вне диапазона", "reval", "цена ушла от входа", 15),
+    ("Монета уже была", "used", "монета уже была в работе", 0),
+]
+
+
+def register_entry_failure(sig: dict, msg: str) -> None:
+    key, label, cd = "other", "прочее", 30
+    for sub, k, lbl, c in _FAIL_RULES:
+        if sub in msg:
+            key, label, cd = k, lbl, c
+            break
+    sym = sig["symbol"]
+    base = sym.split("/")[0]
+    if cd > 0:
+        SYMBOL_COOLDOWN[sym] = max(SYMBOL_COOLDOWN.get(sym, 0.0), time.time() + cd * 60)
+    _FAIL_STATS["n"] += 1
+    _FAIL_STATS["by"][label] = _FAIL_STATS["by"].get(label, 0) + 1
+    _FAIL_STATS["coins"].add(base)
+    log(f"Вход не выполнен {sym}: {msg[:140]} (пауза по монете {cd} мин)")
+    now = time.time()
+    if key == "exists":
+        # позиция есть, а бот её не ведёт: предупреждаем один раз в 12 часов на монету
+        if now - _ORPHAN_ALERTED.get(sym, 0) > 12 * 3600 and not is_signal_active():
+            _ORPHAN_ALERTED[sym] = now
+            send_telegram(
+                f"🚨 {base}: на бирже открыта позиция, которую бот не ведёт (SL/TP и сопровождения нет).\n"
+                f"Проверь счёт и закрой её вручную. Дальше по этой монете бот молчит."
+            )
+    elif "🚨" in msg or "SL не встал" in msg:
+        send_telegram(f"🚨 {base}: {msg[:300]}")
+    elif key == "other" and now - _LAST_OTHER_ALERT[0] > 1800:
+        _LAST_OTHER_ALERT[0] = now
+        send_telegram(f"⚠️ Автовход {base}: неожиданная ошибка\n{msg[:300]}")
+    elif NOTIFY_FAILS:
+        send_telegram(f"⚠️ Автовход не выполнен: {base}\n{msg[:300]}")
+    save_journal()  # паузы по монетам переживают рестарт
+
+
+def maybe_send_fail_digest() -> None:
+    try:
+        if FAIL_DIGEST_MIN <= 0 or not _FAIL_STATS["n"]:
+            return
+        if time.time() - _FAIL_STATS["since"] < FAIL_DIGEST_MIN * 60:
+            return
+        by = ", ".join(f"{k} {v}" for k, v in sorted(_FAIL_STATS["by"].items(), key=lambda kv: -kv[1]))
+        coins = ", ".join(sorted(_FAIL_STATS["coins"])[:12])
+        send_telegram(
+            f"ℹ️ За {FAIL_DIGEST_MIN / 60:g} ч сигналов без входа: {_FAIL_STATS['n']}\n"
+            f"Причины: {by}\nМонеты: {coins}\n(по каждой действует пауза, повторов не будет)"
+        )
+        _FAIL_STATS.update(since=time.time(), n=0, by={}, coins=set())
+    except Exception as e:
+        log("fail digest:", str(e)[:80])
+
+
 def save_journal():
     try:
         import json as _json
@@ -1951,6 +2048,7 @@ def save_journal():
                 "closed_today": STATE.get("closed_today"),
                 "daily_date": str(STATE.get("daily_date")),
                 "used_symbols": USED_SYMBOLS,
+                "cooldowns": {k: v for k, v in SYMBOL_COOLDOWN.items() if v > time.time()},
                 "active_signal": STATE.get("active_signal"),
             }, f, ensure_ascii=False, indent=2)
     except Exception as e:
@@ -1981,6 +2079,15 @@ def load_journal():
         if isinstance(us, dict):
             USED_SYMBOLS.update(us)
             log(f"Монет уже в работе (ONE_SHOT): {len(USED_SYMBOLS)}")
+        cds = data.get("cooldowns")
+        if isinstance(cds, dict):
+            _now = time.time()
+            for _k, _v in cds.items():
+                try:
+                    if float(_v) > _now:
+                        SYMBOL_COOLDOWN[_k] = float(_v)
+                except Exception:
+                    pass
         # активная позиция (если была)
         if data.get("active_signal"):
             STATE["active_signal"] = data["active_signal"]
@@ -2211,6 +2318,20 @@ def open_exchange_trade(sig: dict) -> dict:
     gate = l2_execution_gate(ex, symbol, sig["dir"], amount)
     if not gate.get("ok"):
         return {"ok": False, "msg": gate.get("reason", "L2 abort")}
+    cap = gate.get("amount_cap")
+    if cap and cap < amount:
+        try:
+            new_amt = float(ex.amount_to_precision(symbol, cap))
+        except Exception:
+            new_amt = float(cap)
+        try:
+            min_amt = float((ex.market(symbol).get("limits") or {}).get("amount", {}).get("min") or 0)
+        except Exception:
+            min_amt = 0.0
+        if new_amt <= 0 or new_amt < min_amt:
+            return {"ok": False, "msg": "L2: мало ликвидности — размер после урезания меньше минимального лота"}
+        log(f"Размер урезан по стакану: {amount:g} → {new_amt:g} ({symbol})")
+        amount = new_amt
 
     try:
         try:
@@ -2275,7 +2396,7 @@ def open_exchange_trade(sig: dict) -> dict:
 
         oid = order.get("id") or (order.get("info") or {}).get("orderId")
         mode = "DEMO" if BYBIT_DEMO else "LIVE"
-        risk_usdt = equity * (RISK_PCT / 100.0)
+        risk_usdt = amount * abs(float(sized["entry"]) - float(sig["stop"]))  # фактический риск при урезанном размере
         exec_mode = placed.get("mode", "market")
         return {
             "ok": True,
@@ -4400,6 +4521,8 @@ def scanner_loop():
             log(f"Скан #{STATE['scans']}: пар {len(scan_symbols)}, найдено {len(signals)}")
 
             for s in signals:
+                if SYMBOL_COOLDOWN.get(s["symbol"], 0) > time.time() or is_symbol_used(s["symbol"]):
+                    continue  # пауза после отказа/стопа или монета уже была в работе
                 key = (s["symbol"], s["side"], s["ts"])
                 if key in seen_ts:
                     continue
@@ -4441,11 +4564,7 @@ def scanner_loop():
                             reply_markup=signal_keyboard("active"),
                         )
                     else:
-                        send_telegram(
-                            f"⚠️ Автовход не выполнен [{mode_lbl}]: {base}USDT {s['side']}\n"
-                            f"{trade_info.get('msg')}\n"
-                            f"Позиция не открыта, монета остаётся доступной для следующего сигнала."
-                        )
+                        register_entry_failure(s, str(trade_info.get("msg") or ""))
                     log(f"AUTO: {s['symbol']} {s['side']} ok={trade_info.get('ok')} {trade_info.get('msg')}")
                 elif can_trade:
                     # ручной режим: карточка с кнопкой «Открыть»
@@ -4524,6 +4643,7 @@ def scanner_loop():
             symbols = []  # принудительно обновим список на следующем круге
 
         # Постоянный скан 24/7
+        maybe_send_fail_digest()
         sleep_sec = PRICE_CHECK_SEC if is_signal_active() else SCAN_EVERY_SEC
         time.sleep(max(30, sleep_sec))
 
