@@ -1124,6 +1124,81 @@ def activity_check(df_h1: pd.DataFrame, df_m15: pd.DataFrame) -> tuple[bool, dic
     return False, m
 
 
+# --- Строгий фильтр ложных сигналов (проверяется ПОСЛЕ того, как сетап найден) ---
+SIGNAL_STRICT = os.getenv("SIGNAL_STRICT", "1").strip() == "1"
+ST_ROOM_MIN_R = float(os.getenv("ST_ROOM_MIN_R", "2.0"))              # свободное место до ближайшего уровня H1, в R
+ST_ROOM_LOOKBACK_H1 = int(os.getenv("ST_ROOM_LOOKBACK_H1", "72"))     # сколько H1-свечей искать уровни
+ST_MIN_RISK_ATR = float(os.getenv("ST_MIN_RISK_ATR", "0.6"))          # стоп не ближе N ATR (выносит шумом)
+ST_MAX_RISK_ATR = float(os.getenv("ST_MAX_RISK_ATR", "3.0"))          # стоп не дальше N ATR (поздний вход)
+ST_MAX_EXT_ATR = float(os.getenv("ST_MAX_EXT_ATR", "2.0"))            # вход не дальше N ATR от EMA20 (погоня)
+ST_CONF_CLOSE_POS = float(os.getenv("ST_CONF_CLOSE_POS", "0.65"))     # закрытие подтверждающей свечи в верхних/нижних 35% (длинный фитиль против входа = отказ)
+ST_MAX_BARS = int(os.getenv("ST_MAX_BARS", "4"))                      # подтверждение не позднее N свечей после sweep
+ST_CONF_VOL_MIN = float(os.getenv("ST_CONF_VOL_MIN", "0.9"))          # объём подтверждения ≥ доли среднего
+STRICT_SCAN: dict = {}  # причина -> сколько сигналов отсёк за текущий скан
+
+
+def _nearest_opposing_level(df_h1: pd.DataFrame, entry: float, dir_: int, lookback: int) -> float | None:
+    # Ближайший H1-экстремум против сделки: для лонга - сопротивление выше входа, для шорта - поддержка ниже.
+    n = min(len(df_h1), lookback)
+    if n < 7:
+        return None
+    col = "high" if dir_ == 1 else "low"
+    arr = df_h1[col].iloc[-n:].to_numpy(dtype=float)
+    best = None
+    for i in range(2, n - 2):
+        w = arr[i - 2:i + 3]
+        if dir_ == 1 and arr[i] == w.max() and arr[i] > entry:
+            best = arr[i] if best is None else min(best, arr[i])
+        elif dir_ == -1 and arr[i] == w.min() and arr[i] < entry:
+            best = arr[i] if best is None else max(best, arr[i])
+    tail = float(arr[-2:].max() if dir_ == 1 else arr[-2:].min())  # свежий экстремум ещё не подтверждён пивотом
+    if dir_ == 1 and tail > entry:
+        best = tail if best is None else min(best, tail)
+    if dir_ == -1 and tail < entry:
+        best = tail if best is None else max(best, tail)
+    return best
+
+
+def strict_signal_gate(sig: dict, df_h1: pd.DataFrame, df_m15: pd.DataFrame) -> tuple[bool, str]:
+    # (ok, причина отказа). При сбое расчёта не режем сигнал.
+    if not SIGNAL_STRICT:
+        return True, ""
+    try:
+        d = int(sig["dir"])
+        entry, risk, atr_v = float(sig["entry"]), float(sig["risk"]), float(sig["atr"])
+        if atr_v <= 0 or risk <= 0:
+            return False, "нет данных"
+        conf = df_m15.iloc[-1]
+        r_atr = risk / atr_v
+        if r_atr < ST_MIN_RISK_ATR:
+            return False, "стоп слишком близко"
+        if r_atr > ST_MAX_RISK_ATR:
+            return False, "стоп слишком далеко (поздний вход)"
+        if int(sig.get("bars", 1)) > ST_MAX_BARS:
+            return False, "подтверждение поздно после sweep"
+        ema = float(conf["ema20"])
+        ext = (entry - ema) / atr_v if d == 1 else (ema - entry) / atr_v
+        if ext > ST_MAX_EXT_ATR:
+            return False, "погоня: вход далеко от EMA20"
+        o, c, h, l = float(conf["open"]), float(conf["close"]), float(conf["high"]), float(conf["low"])
+        rng = h - l
+        if rng <= 0:
+            return False, "нет данных"
+        close_pos = (c - l) / rng if d == 1 else (h - c) / rng
+        if close_pos < ST_CONF_CLOSE_POS:
+            return False, "слабое закрытие подтверждающей свечи"
+        vm = float(conf["vol_ma"])
+        if vm > 0 and float(conf["volume"]) < ST_CONF_VOL_MIN * vm:
+            return False, "нет объёма на подтверждении"
+        lvl = _nearest_opposing_level(df_h1, entry, d, ST_ROOM_LOOKBACK_H1)
+        if lvl is not None and abs(lvl - entry) < ST_ROOM_MIN_R * risk:
+            return False, "упор в уровень H1 раньше цели"
+    except Exception as e:
+        log("strict gate:", str(e)[:80])
+        return True, ""
+    return True, ""
+
+
 def _cost_too_high(entry: float, risk: float) -> bool:
     # издержки (комиссии + проскальзывание) в долях R; при крошечном стопе съедают всю прибыль
     if MAX_COST_R <= 0 or risk <= 0:
@@ -3599,6 +3674,7 @@ def run_backtest(ex, symbol: str, params: dict | None = None) -> dict:
         "use_btc": BT_USE_BTC and BTC_FILTER,
         "use_day": BT_USE_DAY,
         "use_act": os.getenv("BT_USE_ACT", "1").strip() == "1" and ACT_ENABLED,
+        "use_strict": os.getenv("BT_USE_STRICT", "1").strip() == "1" and SIGNAL_STRICT,
         "one_pos": BT_ONE_POSITION,
     }
     if params:
@@ -3627,6 +3703,7 @@ def run_backtest(ex, symbol: str, params: dict | None = None) -> dict:
     rr = float(p["rr"])
     fee_r_frac = (float(p["fee_bps"]) + float(p["slip_bps"])) / 10000.0  # от notional; переведём в R позже
     trades = []
+    rej: dict = {}
     i = warm
     while i < len(df_m15) - 2:
         m15 = df_m15.iloc[: i + 1]
@@ -3680,6 +3757,13 @@ def run_backtest(ex, symbol: str, params: dict | None = None) -> dict:
         if not sig:
             i += 1
             continue
+
+        if p["use_strict"]:
+            ok_s, why_s = strict_signal_gate(sig, h1, m15)
+            if not ok_s:
+                rej[why_s] = rej.get(why_s, 0) + 1
+                i += 1
+                continue
 
         # Вход на открытии следующей свечи (как в правилах)
         if i + 1 >= len(df_m15):
@@ -3756,6 +3840,7 @@ def run_backtest(ex, symbol: str, params: dict | None = None) -> dict:
         "bars_m15": len(df_m15),
         "bars_h1": len(df_h1),
         "params": p,
+        "strict_rejects": rej,
     }
 
 
@@ -3769,6 +3854,7 @@ def fmt_backtest(res: dict) -> str:
     flags.append("day" if p.get("use_day") else "no-day")
     flags.append("BTC" if p.get("use_btc") else "no-BTC")
     flags.append("act" if p.get("use_act") else "no-act")
+    flags.append("strict" if p.get("use_strict") else "no-strict")
     flags.append("SMC" if p.get("use_smc") else "no-SMC")
     flags.append(f"RR={p.get('rr', BT_RR):g}")
     flags.append(f"hold≤{p.get('max_hold', BT_MAX_HOLD_BARS)}")
@@ -3788,6 +3874,10 @@ def fmt_backtest(res: dict) -> str:
         "",
         "Без partial/BE/трейла, L2, quality и обучения. Ориентир, не прогноз.",
     ]
+    _rj = res.get("strict_rejects") or {}
+    if _rj:
+        lines.append("")
+        lines.append("Строгий фильтр отсёк: " + ", ".join(f"{k} {v}" for k, v in sorted(_rj.items(), key=lambda kv: -kv[1])))
     if st["n"] and res["trades"]:
         lines.append("")
         lines.append("Последние 5:")
@@ -4267,6 +4357,7 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
     errors = 0
     skipped_day = 0
     skipped_flat = 0
+    STRICT_SCAN.clear()
     skipped_obi = 0
     skipped_btc = 0
     btc_ctx = fetch_btc_context(ex) if BTC_FILTER else {"ok": False}
@@ -4330,6 +4421,11 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
 
         sig = find_pullback_signal(df_m15, trend)
         if sig is None:
+            continue
+
+        ok_strict, why_strict = strict_signal_gate(sig, df_h1, df_m15)
+        if not ok_strict:
+            STRICT_SCAN[why_strict] = STRICT_SCAN.get(why_strict, 0) + 1
             continue
 
         # Whale bias — только в карточку, не режет
@@ -4419,6 +4515,8 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         log(f"Много ошибок данных: {errors}/{len(symbols)}")
     if skipped_flat:
         log(f"Отсеяно как «стоят»/пила: {skipped_flat}")
+    if STRICT_SCAN:
+        log("Строгий фильтр отсёк: " + ", ".join(f"{k} {v}" for k, v in sorted(STRICT_SCAN.items(), key=lambda kv: -kv[1])))
     if skipped_day:
         log(f"Отсеяно по дневному контексту: {skipped_day}")
     if skipped_btc:
@@ -4468,6 +4566,8 @@ def scanner_loop():
         f"{' (навсегда)' if ONE_SHOT_SYMBOLS and ONE_SHOT_DAYS == 0 else ''}\n"
         f"Активность: диапазон 24ч ≥ {MIN_RANGE24_PCT:g}% | 4ч ≥ {ACT_MIN_RANGE4H_PCT:g}% | "
         f"ATR H1 ≥ {ACT_MIN_ATR_H1_PCT:g}% | объём ≥ {ACT_MIN_VOL_RATIO:g}× | ER ≥ {ACT_MIN_ER:g}\n"
+        f"Строгий фильтр ложных сигналов: {'ВКЛ' if SIGNAL_STRICT else 'выкл'} "
+        f"(место до цели ≥ {ST_ROOM_MIN_R:g}R, подтверждение ≤ {ST_MAX_BARS} св., стоп {ST_MIN_RISK_ATR:g}–{ST_MAX_RISK_ATR:g} ATR)\n"
         f"\n"
         f"Кнопки: Открыть / Пропустить / Закрыть\n"
         f"SMC: {'ВКЛ' if SMC_ENABLED else 'выкл'} (BOS/CHoCH/OB/FVG/OTE) | "
@@ -4917,6 +5017,8 @@ def handle_command(text: str):
                     override["use_btc"] = v in ("1", "true", "yes", "on")
                 elif k in ("act", "use_act"):
                     override["use_act"] = v in ("1", "true", "yes", "on")
+                elif k in ("strict", "use_strict"):
+                    override["use_strict"] = v in ("1", "true", "yes", "on")
                 elif k in ("day", "use_day"):
                     override["use_day"] = v in ("1", "true", "yes", "on")
                 elif k in ("fee", "fee_bps"):
