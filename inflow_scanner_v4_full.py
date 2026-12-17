@@ -163,6 +163,17 @@ class Telegram:
         except Exception as e:
             log.debug("editMessageReplyMarkup: %s", e)
 
+    async def edit_caption(self, chat_id: Any, message_id: int, caption: str, reply_markup: Optional[dict]) -> None:
+        params: Dict[str, Any] = {
+            "chat_id": chat_id, "message_id": message_id, "caption": caption[:1024], "parse_mode": "HTML",
+        }
+        if reply_markup:  # без reply_markup Telegram убрал бы кнопки
+            params["reply_markup"] = reply_markup
+        try:
+            await self.call("editMessageCaption", **params)
+        except Exception as e:
+            log.debug("editMessageCaption: %s", e)
+
     async def get_updates(self) -> List[dict]:
         data = await self.call(
             "getUpdates", offset=self.offset, timeout=25, allowed_updates=["message", "callback_query"]
@@ -583,21 +594,19 @@ class Bot:
                     build_chart, sym, side, candles, price, tp_price, sl_price, levels["high"], levels["low"]
                 )
 
-            ai_res = None
-            if self.ai.enabled:
-                ai_res = await self.ai.review(img, build_summary(sig, wick, levels, wall, plan))
-                if ai_res and ai_res["action"] == "REJECT" and config.AI_BLOCK_ON_REJECT:
-                    log.info("%s отсеян AI: %s", sym, ai_res["verdict"])
-                    return
-
             sid = uuid.uuid4().hex[:8]
             self.signals[sid] = {
                 "symbol": sym, "side": side, "price": price, "ts": time.time(), "entered": False,
                 "mode": self.mode_key,
             }
-            self._log_signal(sid, sig, ai_res)
+            self._log_signal(sid, sig, None)
 
-            caption = self._caption(sig, wick, levels, wall, ai_res, plan)
+            # AI стартует параллельно: карточка уходит сразу, оценка дописывается позже
+            ai_task = None
+            if self.ai.enabled:
+                ai_task = asyncio.create_task(self.ai.review(img, build_summary(sig, wick, levels, wall, plan)))
+
+            caption = self._caption(sig, wick, levels, wall, None, plan)
             side_txt = "LONG" if side == "Buy" else "SHORT"
             notional = int(config.MARGIN_USDT * config.LEVERAGE)
             markup = {
@@ -607,13 +616,46 @@ class Bot:
                 ]
             }
             sent = await self.tg.send_photo(img, caption, markup)
+            self.signals[sid]["markup"] = markup
+
+            if ai_task is not None:
+                asyncio.create_task(self._ai_followup(sid, ai_task, sig, wick, levels, wall, plan, sent))
 
             if self.auto and self.api.has_keys:
+                ai_res = None
+                if ai_task is not None:  # в авто-режиме даём AI короткое окно, чтобы успел отсеять REJECT
+                    try:
+                        ai_res = await asyncio.wait_for(asyncio.shield(ai_task), config.AUTO_AI_WAIT_SEC)
+                    except Exception:
+                        ai_res = None
                 await self._auto_enter(sid, ai_res, sent)
         except Exception:
             log.exception("process_signal %s", sym)
         finally:
             self.processing.discard(sym)
+
+    async def _ai_followup(self, sid, ai_task, sig, wick, levels, wall, plan, sent) -> None:
+        """Дожидается AI и дописывает оценку в подпись уже отправленной карточки."""
+        try:
+            ai_res = await ai_task
+        except Exception:
+            log.exception("AI task")
+            return
+        if not ai_res:
+            return
+        for r in reversed(self.store["signals"]):
+            if r["id"] == sid:
+                r["ai"], r["score"] = ai_res["action"], ai_res["score"]
+                self._save_store()
+                break
+        if ai_res["action"] == "REJECT" and config.AI_BLOCK_ON_REJECT:
+            log.info("%s: AI REJECT (карточка уже отправлена)", sig["symbol"])
+        if sent and sent.get("message_id") is not None:
+            cur = self.signals.get(sid, {})
+            await self.tg.edit_caption(
+                sent.get("chat", {}).get("id", self.tg.chat), sent["message_id"],
+                self._caption(sig, wick, levels, wall, ai_res, plan), cur.get("markup"),
+            )
 
     def _caption(self, sig, wick, levels, wall, ai_res, plan) -> str:
         e = html.escape
@@ -1122,10 +1164,9 @@ class Bot:
             f"Статус ордера: {res['status']}"
         )
         if message_id is not None:
-            await self.tg.edit_markup(
-                chat_id, message_id,
-                {"inline_keyboard": [[{"text": "🛑 ЗАКРЫТЬ СДЕЛКУ", "callback_data": f"close:{sid}"}]]},
-            )
+            close_only = {"inline_keyboard": [[{"text": "🛑 ЗАКРЫТЬ СДЕЛКУ", "callback_data": f"close:{sid}"}]]}
+            sig["markup"] = close_only
+            await self.tg.edit_markup(chat_id, message_id, close_only)
 
     async def close_trade(self, sig: Dict[str, Any]) -> None:
         sym = sig["symbol"]

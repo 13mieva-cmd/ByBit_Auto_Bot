@@ -107,8 +107,8 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-4-hydrogen")
 GEMINI_FALLBACK_MODEL_2 = os.getenv("GEMINI_FALLBACK_MODEL_2", "gemini-3.6-flash")  # стабильная, на случай 503 у двух первых
 GEMINI_MODELS = [m for m in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_FALLBACK_MODEL_2) if m]
-AI_TIMEOUT_SEC = 20                    # на один запрос к модели
-AI_TOTAL_BUDGET_SEC = 40               # на весь отзыв (все модели и ретраи); дальше — карточка без AI
+AI_TIMEOUT_SEC = 30                    # на один запрос к модели (карточку это не задерживает)
+AI_TOTAL_BUDGET_SEC = 75               # на весь отзыв (все модели и ретраи); карточка уходит сразу, AI дописывается в подпись
 AI_MAX_OUTPUT_TOKENS = 2048             # с запасом: у моделей 3.x/4 «мысли» тоже тратят лимит токенов
 AI_BACKOFF_SEC = 90                    # пауза AI после 429 / сбоя всех моделей
 
@@ -133,6 +133,7 @@ LOG_FILE = os.getenv("LOG_FILE", "bot.log")
 DATA_FILE = os.getenv("DATA_FILE") or os.path.join(os.path.dirname(STATE_FILE), "data.json")  # история сделок/сигналов, настройки
 
 # ───────────────────────── Авто-торговля ─────────────────────────
+AUTO_AI_WAIT_SEC = 10                  # сколько авто-режим ждёт AI перед входом (не успел — входим без него)
 AUTO_SKIP_AI_REJECT = True             # в авто-режиме не входить, если AI вынес вердикт REJECT
 
 # ───────────────────────── Бэктест (кнопка «Бэктест») ─────────────────────────
