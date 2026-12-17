@@ -23,6 +23,13 @@ def _float(name: str, default: float) -> float:
         return default
 
 
+def _int(name: str, default: int) -> int:
+    try:
+        return int(float(os.getenv(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
 # ───────────────────────── Ключи ─────────────────────────
 BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()
 BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
@@ -94,20 +101,20 @@ AI_TIMEOUT_SEC = 30
 AI_BACKOFF_SEC = 90                    # пауза AI после 429 / сбоя всех моделей
 
 # ───────────────────────── Торговля / риск ─────────────────────────
-LEVERAGE = 5
-MARGIN_USDT = 20.0                     # 20 * 5x = $100 номинал
-SLIPPAGE_PCT = 0.15                    # допуск IOC-лимитки
-TP_PCT = 1.10
-SL_PCT = 0.45
-MAX_POSITIONS = 2
+LEVERAGE = max(1, _int("LEVERAGE", 5))
+MARGIN_USDT = max(1.0, _float("MARGIN_USDT", 20.0))   # номинал = MARGIN_USDT * LEVERAGE (20*5 = $100)
+SLIPPAGE_PCT = _float("SLIPPAGE_PCT", 0.15)           # допуск IOC-лимитки
+TP_PCT = _float("TP_PCT", 1.10)
+SL_PCT = _float("SL_PCT", 0.45)
+MAX_POSITIONS = max(1, _int("MAX_POSITIONS", 2))
 SIGNAL_TTL_SEC = 90                    # сколько живёт кнопка «ВОЙТИ»
 MAX_ENTRY_DRIFT_PCT = 0.30             # не входить, если цена ушла от сигнала дальше
 
 BE_TRIGGER_PCT = 0.50                  # при +0.50% переносим SL
 BE_LOCK_PCT = 0.15                     # на +0.15% от входа (покрытие комиссий)
 
-KILL_DAILY_LOSS_USDT = 15.0
-KILL_CONSEC_STOPS = 3
+KILL_DAILY_LOSS_USDT = _float("KILL_DAILY_LOSS_USDT", 15.0)
+KILL_CONSEC_STOPS = max(1, _int("KILL_CONSEC_STOPS", 3))
 
 STATE_FILE = os.getenv("STATE_FILE", "state.json")   # на Railway -> /data/state.json (Volume)
 LOG_FILE = os.getenv("LOG_FILE", "bot.log")
