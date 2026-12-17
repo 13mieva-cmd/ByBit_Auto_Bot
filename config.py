@@ -94,8 +94,8 @@ BLOCK_ON_LEVEL_ROOM = False            # True -> отсекать, если до
 AI_BLOCK_ON_REJECT = False             # True -> не слать карточки с вердиктом REJECT
 
 # ───────────────────────── Vision AI (Уровень 3) ─────────────────────────
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-pro")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-4-hydrogen")
 GEMINI_MODELS = [m for m in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL) if m]
 AI_TIMEOUT_SEC = 30
 AI_BACKOFF_SEC = 90                    # пауза AI после 429 / сбоя всех моделей
