@@ -408,6 +408,44 @@ class BybitClient:
             "tp": float(tp_price),
         }
 
+    async def place_limit_entry(
+        self, symbol: str, side: str, limit_price: float, leverage: int, margin_usdt: float,
+        sl_pct: float, tp_pct: float,
+    ) -> Dict[str, Any]:
+        """Лимитный GTC-ордер на откате + серверные SL/TP (считаются от цены лимитки)."""
+        inst = self._inst(symbol)
+        buy = side == "Buy"
+        px = self.round_price(symbol, limit_price)
+        sl_f, tp_f = Decimal(str(sl_pct)) / 100, Decimal(str(tp_pct)) / 100
+        sl_price = self.round_price(symbol, float(px * (1 - sl_f) if buy else px * (1 + sl_f)))
+        tp_price = self.round_price(symbol, float(px * (1 + tp_f) if buy else px * (1 - tp_f)))
+        qty = self.round_qty(symbol, float(Decimal(str(margin_usdt)) * Decimal(leverage) / px))
+        if inst["max_qty"] > 0 and qty > inst["max_qty"]:
+            qty = self.round_qty(symbol, float(inst["max_qty"]))
+        if qty < inst["min_qty"] or qty <= 0:
+            raise BybitError(-5, f"qty {qty} меньше minOrderQty {inst['min_qty']}", "place_limit_entry")
+        if inst["min_notional"] > 0 and qty * px < inst["min_notional"]:
+            raise BybitError(-6, f"номинал {qty * px} меньше минимального {inst['min_notional']}", "place_limit_entry")
+        params = {
+            "category": config.CATEGORY, "symbol": symbol, "side": side, "orderType": "Limit",
+            "qty": _dstr(qty), "price": _dstr(px), "timeInForce": "GTC", "positionIdx": 0,
+            "stopLoss": _dstr(sl_price), "takeProfit": _dstr(tp_price), "tpslMode": "Full",
+            "slTriggerBy": "LastPrice", "tpTriggerBy": "LastPrice",
+            "slOrderType": "Market", "tpOrderType": "Market",
+            "orderLinkId": f"inflow_{uuid.uuid4().hex[:16]}",
+        }
+        res = await self._request("POST", "/v5/order/create", params, auth=True)
+        return {
+            "order_id": res.get("orderId", ""), "qty": float(qty), "limit_price": float(px),
+            "sl": float(sl_price), "tp": float(tp_price),
+        }
+
+    async def cancel_order(self, symbol: str, order_id: str) -> None:
+        await self._request(
+            "POST", "/v5/order/cancel",
+            {"category": config.CATEGORY, "symbol": symbol, "orderId": order_id}, auth=True,
+        )
+
     async def set_trading_stop(
         self,
         symbol: str,

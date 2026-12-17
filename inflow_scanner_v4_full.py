@@ -21,8 +21,6 @@ import websockets
 import backtest
 import config
 import context_analyzer as ctx
-import scoring
-from ai_reviewer import AIReviewer, build_summary
 from bybit_api import BybitClient, BybitError
 from chart_builder import build_chart
 
@@ -190,7 +188,6 @@ class Bot:
     def __init__(self) -> None:
         self.api = BybitClient()
         self.tg = Telegram()
-        self.ai = AIReviewer()
         self.running = True
 
         self.symbols: List[str] = []
@@ -211,6 +208,7 @@ class Bot:
         self.chart_lock = asyncio.Lock()
         self._ws_restart = asyncio.Event()
         self._bt_running = False
+        self.pending: Dict[str, Dict[str, Any]] = {}   # лимитные входы на откате: symbol -> данные ордера
 
         self.live = not config.USE_DEMO
         self.api.set_mode(self.live)
@@ -334,17 +332,14 @@ class Bot:
             log.warning("BYBIT_API_KEY/SECRET не заданы — торговля кнопками недоступна")
 
         mode = "MAINNET ⚠️" if self.live else "DEMO"
-        if config.AI_MODE == "score":
-            ai_txt = f"Скоринг: on (APPROVE ≥{config.SCORE_APPROVE_MIN}, REJECT <{config.SCORE_CAUTION_MIN})"
-        elif config.AI_MODE == "gemini":
-            ai_txt = f"AI: {'on (' + ' → '.join(config.GEMINI_MODELS) + ')' if self.ai.enabled else 'off'}"
-        else:
-            ai_txt = "AI/скоринг: off"
         await self.tg.send_message(
             f"🚀 <b>inflow_scanner_v4_full</b> запущен\n"
-            f"Режим: <b>{mode}</b> | пар: {len(self.symbols)} | {ai_txt}\n"
+            f"Режим: <b>{mode}</b> | пар: {len(self.symbols)} | скоринг: авто от {config.MIN_AUTO_SCORE}/100\n"
             f"Авто-торговля: {'🤖 ВКЛ' if self.auto else 'выкл'}\n"
-            f"Плечо {config.LEVERAGE}x, маржа {config.MARGIN_USDT:g} USDT, TP +{config.TP_PCT}% / SL -{config.SL_PCT}%\n"
+            f"Тренд: EMA{config.EMA_FAST_PERIOD}/EMA{config.EMA_SLOW_PERIOD} (1m) | вход лимиткой на откате "
+            f"{config.PULLBACK_RETRACE_PCT * 100:.0f}% (ждём {config.LIMIT_ORDER_TTL_SEC} с)\n"
+            f"Плечо {config.LEVERAGE}x, маржа {config.MARGIN_USDT:g} USDT, TP +{config.TP_PCT:g}% / SL за основание импульса "
+            f"({config.SL_MIN_PCT:g}–{config.SL_MAX_PCT:g}%)\n"
             f"Kill-Switch: {'🛑 АКТИВЕН — ' + html.escape(self.state['reason']) if self.state['killed'] else 'ок'}\n"
             f"Управление — кнопками внизу.",
             reply_markup=MAIN_KEYBOARD,
@@ -576,50 +571,59 @@ class Bot:
                 self.api.get_orderbook(sym, config.ORDERBOOK_LIMIT),
             )
             price = sig["price"]
+
+            # 1) старший тренд: без подтверждения сигнал отсеивается полностью
+            trend = ctx.trend_filter(candles, price, side)
+            if not trend["confirmed"]:
+                log.info("%s отсеян трендом: %s", sym, trend["reason"])
+                return
+
             levels = ctx.liquidity_levels(candles, price, side)
             wall = ctx.orderbook_wall(ob, price, side)
-
             if wall["has_wall"] and config.BLOCK_ON_WALL:
                 log.info("%s отсеян: встречная плита x%.1f на %.2f%%", sym, wall["ratio"], wall["dist_pct"])
                 return
             if not levels["room_ok"] and config.BLOCK_ON_LEVEL_ROOM:
-                log.info("%s отсеян: до %s всего %.2f%%", sym, levels["target_name"], levels["target_dist_pct"])
+                log.info(
+                    "%s отсеян: до %s %.2f%% < нужных %.2f%%",
+                    sym, levels["target_name"], levels["target_dist_pct"], levels["room_need"],
+                )
                 return
 
+            # 2) лимитка на откате от пика импульса; SL за основание импульса
             sign = 1 if side == "Buy" else -1
-            tp_price = price * (1 + sign * config.TP_PCT / 100)
-            sl_price = price * (1 - sign * config.SL_PCT / 100)
+            impulse_start = float(sig["trades"][0][1])
+            impulse_peak = float(wick["peak"])
+            limit_px = self._pullback_limit(sym, side, impulse_start, impulse_peak)
+            sl_pct = ctx.stop_pct(side, limit_px, impulse_start)
+            tp_price = limit_px * (1 + sign * config.TP_PCT / 100)
+            sl_price = limit_px * (1 - sign * sl_pct / 100)
             plan = {
-                "entry": self.api.fmt_price(sym, price),
+                "peak": self.api.fmt_price(sym, impulse_peak),
+                "entry": self.api.fmt_price(sym, limit_px),
                 "tp": self.api.fmt_price(sym, tp_price),
                 "sl": self.api.fmt_price(sym, sl_price),
+                "sl_pct": sl_pct,
             }
 
             async with self.chart_lock:
                 img = await asyncio.to_thread(
-                    build_chart, sym, side, candles, price, tp_price, sl_price, levels["high"], levels["low"]
+                    build_chart, sym, side, candles, price, tp_price, sl_price, levels["high"], levels["low"],
+                    90, limit_px,
                 )
+
+            # 3) скоринг 0–100
+            score = ctx.score_signal(sig, levels, wall, trend)
 
             sid = uuid.uuid4().hex[:8]
             self.signals[sid] = {
                 "symbol": sym, "side": side, "price": price, "ts": time.time(), "entered": False,
-                "mode": self.mode_key,
+                "mode": self.mode_key, "impulse_start": impulse_start, "impulse_peak": impulse_peak,
+                "score": score["score"],
             }
+            self._log_signal(sid, sig, score, impulse_start, impulse_peak, trend)
 
-            # скоринг считается мгновенно; Gemini (если AI_MODE=gemini) стартует параллельно
-            ai_res: Optional[Dict[str, Any]] = None
-            ai_task = None
-            if config.AI_MODE == "score":
-                ai_res = scoring.score_signal(sig, wick, levels, wall)
-            elif config.AI_MODE == "gemini" and self.ai.enabled:
-                ai_task = asyncio.create_task(self.ai.review(img, build_summary(sig, wick, levels, wall, plan)))
-            self._log_signal(sid, sig, ai_res)
-
-            if ai_res and ai_res["action"] == "REJECT" and config.AI_BLOCK_ON_REJECT:
-                log.info("%s отсеян скорингом: %s", sym, ai_res["verdict"])
-                return
-
-            caption = self._caption(sig, wick, levels, wall, ai_res, plan)
+            caption = self._caption(sig, wick, levels, wall, score, plan, trend)
             side_txt = "LONG" if side == "Buy" else "SHORT"
             notional = int(config.MARGIN_USDT * config.LEVERAGE)
             markup = {
@@ -631,82 +635,45 @@ class Bot:
             sent = await self.tg.send_photo(img, caption, markup)
             self.signals[sid]["markup"] = markup
 
-            if ai_task is not None:
-                asyncio.create_task(self._ai_followup(sid, ai_task, sig, wick, levels, wall, plan, sent))
-
             if self.auto and self.api.has_keys:
-                auto_res = ai_res
-                if ai_task is not None and config.AUTO_AI_WAIT_SEC > 0:  # Gemini: короткое окно, чтобы успел отсеять REJECT
-                    try:
-                        auto_res = await asyncio.wait_for(asyncio.shield(ai_task), config.AUTO_AI_WAIT_SEC)
-                    except Exception:
-                        auto_res = None
-                await self._auto_enter(sid, auto_res, sent)
+                await self._auto_enter(sid, score, sent)
         except Exception:
             log.exception("process_signal %s", sym)
         finally:
             self.processing.discard(sym)
 
-    async def _ai_followup(self, sid, ai_task, sig, wick, levels, wall, plan, sent) -> None:
-        """Дожидается AI и дописывает оценку в подпись уже отправленной карточки."""
-        try:
-            ai_res = await ai_task
-        except Exception:
-            log.exception("AI task")
-            return
-        if not ai_res:
-            return
-        for r in reversed(self.store["signals"]):
-            if r["id"] == sid:
-                r["ai"], r["score"] = ai_res["action"], ai_res["score"]
-                self._save_store()
-                break
-        if ai_res["action"] == "REJECT" and config.AI_BLOCK_ON_REJECT:
-            log.info("%s: AI REJECT (карточка уже отправлена)", sig["symbol"])
-        if sent and sent.get("message_id") is not None:
-            cur = self.signals.get(sid, {})
-            await self.tg.edit_caption(
-                sent.get("chat", {}).get("id", self.tg.chat), sent["message_id"],
-                self._caption(sig, wick, levels, wall, ai_res, plan), cur.get("markup"),
-            )
-
-    def _caption(self, sig, wick, levels, wall, ai_res, plan) -> str:
+    def _caption(self, sig, wick, levels, wall, score, plan, trend) -> str:
         e = html.escape
         side = sig["side"]
         icon, side_txt = ("🟢", "LONG") if side == "Buy" else ("🔴", "SHORT")
         sym = sig["symbol"]
+        auto_ok = score["score"] >= config.MIN_AUTO_SCORE
+        arrow = "▲ UP" if trend["direction"] == "UP" else ("▼ DOWN" if trend["direction"] == "DOWN" else "—")
         lines = [
             f"{icon} <b>{side_txt} #{sym}</b>",
+            f"🏆 Скоринг: <b>{score['score']}/100</b> "
+            + ("✅ авто-вход" if auto_ok else f"⚠️ ниже порога авто-входа ({config.MIN_AUTO_SCORE})"),
             f"⚡ {sig['chg']:+.2f}% за {config.IMPULSE_WINDOW_SEC}с | объём x{sig['ratio']:.1f} (${sig['vol'] / 1000:.0f}k) | "
             f"дельта {sig['dir_share'] * 100:.0f}%",
             f"₿ BTC 2м {sig['btc_2m']:+.2f}% / 4с {sig['btc_4s']:+.2f}% | фандинг {sig['funding'] * 100:+.4f}%",
+            f"📈 Тренд EMA {arrow}: EMA50 {trend['ema50']:g} · EMA200 {trend['ema200']:g} | 15м {trend['run15']:+.1f}%",
         ]
         if levels.get("high") is not None:
             if levels["broke_out"]:
-                lv = f"📏 пробой {levels['target_name']}"
+                lines.append(f"📏 пробой {levels['target_name']} | откат {wick['pullback_ratio'] * 100:.0f}%")
             else:
-                ok = "✅" if levels["room_ok"] else "⚠️ мало места"
-                lv = f"📏 до {levels['target_name']}: {levels['target_dist_pct']:.2f}% {ok}"
-            lines.append(lv + f" | откат {wick['pullback_ratio'] * 100:.0f}%")
-        if wall["has_wall"]:
-            lines.append(f"🧱 плита ${wall['notional'] / 1000:.0f}k на {wall['dist_pct']:.2f}% (x{wall['ratio']:.1f})")
-        else:
-            lines.append(f"🧱 стакан чист (макс x{wall['ratio']:.1f})")
-
-        plan_line = (
-            f"🎯 Вход {plan['entry']} | TP {plan['tp']} (+{config.TP_PCT}%) | SL {plan['sl']} (-{config.SL_PCT}%)"
+                lines.append(f"📏 до {levels['target_name']}: {levels['target_dist_pct']:.2f}% ✅ | откат {wick['pullback_ratio'] * 100:.0f}%")
+        lines.append(
+            f"🧱 стакан чист (макс x{wall['ratio']:.1f})" if not wall["has_wall"]
+            else f"🧱 плита ${wall['notional'] / 1000:.0f}k на {wall['dist_pct']:.2f}% (x{wall['ratio']:.1f})"
         )
-        if ai_res:
-            mark = {"APPROVE": "✅", "CAUTION": "⚠️", "REJECT": "⛔"}[ai_res["action"]]
-            label = "📐 Скоринг" if ai_res.get("model") == "score" else "🤖 AI"
-            head = f"{label} {ai_res['score']}/10 {mark} {ai_res['action']}: "
-            base_len = len("\n".join(lines + [plan_line])) + len(head) + 40
-            room = max(1000 - base_len, 60)
-            verdict = ai_res["verdict"]
-            if len(verdict) > room:
-                verdict = verdict[: room - 1].rstrip() + "…"
-            lines.append(head + e(verdict))
-        lines.append(plan_line)
+        lines.append(f"<i>{e(score['breakdown'])}</i>")
+        lines.append(
+            f"🔺 Пик импульса: <b>{plan['peak']}</b>\n"
+            f"🎯 Лимитка на откат (-{config.PULLBACK_RETRACE_PCT * 100:.0f}%): <b>{plan['entry']}</b> "
+            f"(ждём {config.LIMIT_ORDER_TTL_SEC}с)\n"
+            f"TP {plan['tp']} (+{config.TP_PCT:g}%) | SL {plan['sl']} (-{plan['sl_pct']:.2f}%, за основание импульса)"
+        )
         return "\n".join(lines)
 
     # ───────────── Telegram: polling ─────────────
@@ -768,8 +735,7 @@ class Bot:
                 return
             if action == "closepos":
                 await self.tg.answer_callback(cb_id, "Закрываю...")
-                await self.api.close_position_market(arg)
-                await self.tg.send_message(f"🛑 {html.escape(arg)}: отправлен рыночный reduceOnly-ордер на закрытие.")
+                await self._close_symbol(arg)
                 return
 
             sig = self.signals.get(arg)
@@ -881,6 +847,13 @@ class Bot:
         else:
             lines.append("Ключи Bybit для этого режима не заданы — позиции недоступны.")
 
+        for sym, p in self.pending.items():
+            lines.append(
+                f"⏳ <b>{html.escape(sym)}</b> ждёт откат: лимит {p['limit']:g} "
+                f"(ещё {max(int(p['deadline'] - time.time()), 0)}с)"
+            )
+            rows.append([{"text": f"❎ Снять {sym}", "callback_data": f"closepos:{sym}"}])
+
         hist = [t for t in self.store["trades"] if t.get("mode") == self.mode_key][-10:]
         if hist:
             lines.append("\n<b>Последние закрытые</b>")
@@ -919,22 +892,35 @@ class Bot:
                 if start < now_ms:
                     try:
                         candles = await self.api.get_klines(
-                            s["symbol"], "1", horizon + 1, start=start, end=min(end, now_ms)
+                            s["symbol"], "1", horizon + 3, start=start, end=min(end, now_ms)
                         )
                     except BybitError as e:
                         log.warning("бэктест %s: %s", s["symbol"], e)
                         continue
                     await asyncio.sleep(0.12)
-                res = backtest.simulate(
-                    s["side"], s["price"], [c for c in candles if c["t"] >= start],
-                    config.TP_PCT, config.SL_PCT, horizon, complete=end <= now_ms,
-                )
-                results.append({**s, **res})
+                cl = [c for c in candles if c["t"] >= start]
+                s_start = s.get("impulse_start")
+                s_peak = s.get("impulse_peak")
+                res = {"outcome": "OPEN", "pnl_pct": 0.0}
+                pb = None
+                if s_start and s_peak:
+                    stop_fn = lambda entry, _s=s, _st=s_start: ctx.stop_pct(_s["side"], entry, _st)
+                    res = backtest.simulate(
+                        s["side"], s["price"], cl, config.TP_PCT, stop_fn(s["price"]), horizon,
+                        complete=end <= now_ms,
+                    )
+                    pb = backtest.simulate_pullback(
+                        s["side"], s_start, s_peak, cl, config.PULLBACK_RETRACE_PCT,
+                        max(1, -(-config.LIMIT_ORDER_TTL_SEC // 60)), config.TP_PCT, stop_fn, horizon, now_ms,
+                    )
+                results.append({**s, **res, "pb": pb})
         finally:
             self._bt_running = False
         notional = config.MARGIN_USDT * config.LEVERAGE
         await self.tg.send_message(backtest.format_report(
-            results, config.TP_PCT, config.SL_PCT, horizon, config.BACKTEST_FEE_PCT, notional
+            results, config.TP_PCT, f"{config.SL_MIN_PCT:g}–{config.SL_MAX_PCT:g}% (за основание импульса)", horizon,
+            config.BACKTEST_FEE_PCT, notional,
+            {"ratio": config.PULLBACK_RETRACE_PCT, "wait": config.LIMIT_ORDER_TTL_SEC}, config.MIN_AUTO_SCORE,
         ))
 
     async def cmd_auto_on(self) -> None:
@@ -967,10 +953,11 @@ class Bot:
         kill = f"\n🛑 Kill-Switch сейчас активен — входы заблокированы до «Сброс»/нового дня." if self.kill_active() else ""
         await self.tg.send_message(
             f"🤖 Авто-торговля <b>включена</b> ({'MAINNET ⚠️' if self.live else 'DEMO'})\n"
-            f"Каждый сигнал, прошедший фильтры"
-            f"{' (кроме вердикта AI REJECT)' if config.AUTO_SKIP_AI_REJECT else ''}, открывается сразу.\n"
+            f"Сигнал, прошедший фильтры тренда и контекста, со скорингом ≥ {config.MIN_AUTO_SCORE}/100 "
+            f"выставляется лимиткой на откате {config.PULLBACK_RETRACE_PCT * 100:.0f}% (ждём {config.LIMIT_ORDER_TTL_SEC}с).\n"
             f"Номинал ${config.MARGIN_USDT * config.LEVERAGE:,.0f} ({config.LEVERAGE}x), макс. позиций {config.MAX_POSITIONS}, "
-            f"TP +{config.TP_PCT}% / SL -{config.SL_PCT}%, безубыток при +{config.BE_TRIGGER_PCT}%.\n"
+            f"TP +{config.TP_PCT:g}% / SL за основание импульса ({config.SL_MIN_PCT:g}–{config.SL_MAX_PCT:g}%), "
+            f"безубыток при +{config.BE_TRIGGER_PCT}%.\n"
             f"Kill-Switch: -{config.KILL_DAILY_LOSS_USDT:g} USDT за день или {config.KILL_CONSEC_STOPS} стопа подряд."
             f"{kill}"
         )
@@ -981,11 +968,12 @@ class Bot:
             return
         await self._set_auto(False)
 
-    async def _auto_enter(self, sid: str, ai_res: Optional[Dict[str, Any]], sent: Optional[dict]) -> None:
+    async def _auto_enter(self, sid: str, score: Dict[str, Any], sent: Optional[dict]) -> None:
         sig = self.signals[sid]
-        if ai_res and ai_res["action"] == "REJECT" and config.AUTO_SKIP_AI_REJECT:
+        if score["score"] < config.MIN_AUTO_SCORE:
             await self.tg.send_message(
-                f"🤖 Авто-вход {html.escape(sig['symbol'])} пропущен: вердикт REJECT ({ai_res.get('score', '?')}/10)."
+                f"🤖 Авто-вход {html.escape(sig['symbol'])} пропущен: скоринг {score['score']}/100 "
+                f"< {config.MIN_AUTO_SCORE}. Можно войти вручную кнопкой «ВОЙТИ»."
             )
             return
         chat_id = (sent or {}).get("chat", {}).get("id", self.tg.chat)
@@ -1022,7 +1010,7 @@ class Bot:
         async with self.entry_lock:
             if self.live == live:
                 return
-            if self.positions or (self.api.has_keys and await self.api.get_positions()):
+            if self.positions or self.pending or (self.api.has_keys and await self.api.get_positions()):
                 await self.tg.send_message("❌ Есть открытые позиции — сначала закройте их, затем переключайте режим.")
                 return
             prev = self.live
@@ -1102,10 +1090,14 @@ class Bot:
         await self.tg.send_message("🔓 Kill-Switch снят вручную (дневной PnL сохранён).")
 
     # ───────────── журнал сигналов (для бэктеста) ─────────────
-    def _log_signal(self, sid: str, sig: Dict[str, Any], ai_res: Optional[Dict[str, Any]]) -> None:
+    def _log_signal(
+        self, sid: str, sig: Dict[str, Any], score: Dict[str, Any],
+        impulse_start: float, impulse_peak: float, trend: Dict[str, Any],
+    ) -> None:
         self.store["signals"].append({
             "id": sid, "ts": sig["ts"], "symbol": sig["symbol"], "side": sig["side"], "price": sig["price"],
-            "ai": ai_res["action"] if ai_res else None, "score": ai_res["score"] if ai_res else None,
+            "impulse_start": impulse_start, "impulse_peak": impulse_peak,
+            "score": score["score"], "run15": round(trend["run15"], 2), "ema_gap": round(trend["gap_pct"], 3),
             "entered": False, "mode": self.mode_key,
         })
         del self.store["signals"][:-500]
@@ -1140,66 +1132,143 @@ class Bot:
                 await send("Уже входили по этому сигналу.")
                 return
             open_pos = await self.api.get_positions()
-            if any(p["symbol"] == sym for p in open_pos):
-                await send(f"По {html.escape(sym)} уже есть открытая позиция.")
+            if any(p["symbol"] == sym for p in open_pos) or sym in self.pending:
+                await send(f"По {html.escape(sym)} уже есть позиция или ожидающий вход.")
                 return
-            if len(open_pos) >= config.MAX_POSITIONS:
-                await send(f"Лимит позиций: {len(open_pos)}/{config.MAX_POSITIONS}. Вход отменён.")
-                return
-
-            tk = await self.api.get_ticker(sym)
-            ref = float(tk["ask1Price"] if side == "Buy" else tk["bid1Price"])
-            drift = (ref - sig["price"]) / sig["price"] * 100
-            if (side == "Buy" and drift > config.MAX_ENTRY_DRIFT_PCT) or (
-                side == "Sell" and -drift > config.MAX_ENTRY_DRIFT_PCT
-            ):
-                await send(f"⚠️ Цена ушла на {drift:+.2f}% от сигнала — вход отменён.")
+            if len(open_pos) + len(self.pending) >= config.MAX_POSITIONS:
+                await send(f"Лимит позиций: {len(open_pos) + len(self.pending)}/{config.MAX_POSITIONS}. Вход отменён.")
                 return
 
-            await self.api.setup_margin(sym, config.LEVERAGE)
-            res = await self.api.place_entry(
-                sym, side, ref, config.LEVERAGE, config.MARGIN_USDT,
-                config.SLIPPAGE_PCT, config.SL_PCT, config.TP_PCT,
-            )
-            if res["filled_qty"] <= 0:
-                await send(
-                    f"⚪ {html.escape(sym)}: IOC не исполнился (статус {res['status']}), цена ушла за допуск "
-                    f"{config.SLIPPAGE_PCT}%. Позиции нет."
-                )
-                return
-            sig["entered"] = True
-            self._mark_signal_entered(sid)
-
-        entry = res["avg_price"] or ref
-        self._register_position(sym, side, entry, res["filled_qty"], sig_id=sid, auto=auto)
-        side_txt = "LONG" if side == "Buy" else "SHORT"
-        await send(
-            f"{'🤖 АВТО: ' if auto else ''}✅ <b>{side_txt} {html.escape(sym)}</b> открыт\n"
-            f"Qty {res['filled_qty']:g} @ {entry:g} | {config.LEVERAGE}x isolated\n"
-            f"SL {self.api.fmt_price(sym, res['sl'])} | TP {self.api.fmt_price(sym, res['tp'])}\n"
-            f"Статус ордера: {res['status']}"
-        )
-        if message_id is not None:
-            close_only = {"inline_keyboard": [[{"text": "🛑 ЗАКРЫТЬ СДЕЛКУ", "callback_data": f"close:{sid}"}]]}
-            sig["markup"] = close_only
-            await self.tg.edit_markup(chat_id, message_id, close_only)
+            await self._place_pullback(sid, sig, chat_id, message_id, auto)
 
     async def close_trade(self, sig: Dict[str, Any]) -> None:
-        sym = sig["symbol"]
+        await self._close_symbol(sig["symbol"])
+
+    async def _close_symbol(self, sym: str) -> None:
+        """Закрывает позицию; если по монете ждёт лимитка на откате — снимает её."""
+        p = self.pending.pop(sym, None)
+        if p:
+            try:
+                await self.api.cancel_order(sym, p["order_id"])
+            except BybitError as e:
+                log.warning("cancel %s: %s", sym, e)
+            info = await self.api.get_order(sym, p["order_id"])
+            if not (info and float(info.get("cumExecQty") or 0) > 0):
+                await self.tg.send_message(f"❎ {html.escape(sym)}: ордер на откате снят, позиции нет.")
+                return
         await self.api.close_position_market(sym)
         await self.tg.send_message(f"🛑 {html.escape(sym)}: отправлен рыночный reduceOnly-ордер на закрытие.")
 
+    # ───────────── вход лимиткой на откате ─────────────
+    def _pullback_limit(self, sym: str, side: str, start: float, peak: float) -> float:
+        raw = backtest.pullback_limit(side, start, peak, config.PULLBACK_RETRACE_PCT)
+        return float(self.api.round_price(sym, raw))
+
+    async def _place_pullback(
+        self, sid: str, sig: Dict[str, Any], chat_id: Any, message_id: Optional[int], auto: bool
+    ) -> None:
+        sym, side = sig["symbol"], sig["side"]
+        send = self.tg.send_message
+        tk = await self.api.get_ticker(sym)
+        ask, bid = float(tk["ask1Price"]), float(tk["bid1Price"])
+        start, peak = float(sig["impulse_start"]), float(sig["impulse_peak"])
+        cur = ask if side == "Buy" else bid
+        # импульс уже полностью отыгран назад — входить в него незачем
+        if (side == "Buy" and cur < start) or (side == "Sell" and cur > start):
+            await send(f"⚪ {html.escape(sym)}: цена вернулась к началу импульса — вход на откате не нужен.")
+            return
+        limit = self._pullback_limit(sym, side, start, peak)
+        sl_pct = ctx.stop_pct(side, limit, start)
+        await self.api.setup_margin(sym, config.LEVERAGE)
+        res = await self.api.place_limit_entry(
+            sym, side, limit, config.LEVERAGE, config.MARGIN_USDT, sl_pct, config.TP_PCT
+        )
+        sig["entered"] = True
+        self._mark_signal_entered(sid)
+        p = {
+            "order_id": res["order_id"], "side": side, "limit": res["limit_price"], "sid": sid, "qty": res["qty"],
+            "auto": auto, "sl_pct": sl_pct, "deadline": time.time() + config.LIMIT_ORDER_TTL_SEC,
+        }
+        self.pending[sym] = p
+        asyncio.create_task(self._watch_pending(sym, sig, res))
+        side_txt = "LONG" if side == "Buy" else "SHORT"
+        await send(
+            f"{'🤖 АВТО: ' if auto else ''}⏳ <b>{side_txt} {html.escape(sym)}</b>: лимитка на откате "
+            f"@ {self.api.fmt_price(sym, res['limit_price'])} (-{config.PULLBACK_RETRACE_PCT * 100:.0f}% от пика импульса)\n"
+            f"Сейчас {self.api.fmt_price(sym, cur)} | ждём {config.LIMIT_ORDER_TTL_SEC}с, затем отмена\n"
+            f"SL {self.api.fmt_price(sym, res['sl'])} (-{sl_pct:.2f}%) | TP {self.api.fmt_price(sym, res['tp'])} (+{config.TP_PCT:g}%)"
+        )
+        if message_id is not None:
+            close_only = {"inline_keyboard": [[{"text": "🛑 СНЯТЬ / ЗАКРЫТЬ", "callback_data": f"close:{sid}"}]]}
+            sig["markup"] = close_only
+            await self.tg.edit_markup(chat_id, message_id, close_only)
+
+    async def _watch_pending(self, sym: str, sig: Dict[str, Any], res: Dict[str, Any]) -> None:
+        """Ждёт исполнения лимитки LIMIT_ORDER_TTL_SEC; не исполнилась — cancel; частично — отменяет остаток."""
+        p = self.pending.get(sym)
+        if not p:
+            return
+        oid, final = p["order_id"], None
+        try:
+            while time.time() < p["deadline"]:
+                await asyncio.sleep(1.0)
+                if self.pending.get(sym) is not p:      # снято кнопкой / режим сменили
+                    return
+                info = await self.api.get_order(sym, oid)
+                if info and info.get("orderStatus") in ("Filled", "Cancelled", "Rejected", "Deactivated"):
+                    final = info
+                    break
+            if final is None:                           # TTL вышел — снимаем (в т.ч. остаток частичного)
+                try:
+                    await self.api.cancel_order(sym, oid)
+                except BybitError as e:
+                    log.info("cancel %s: %s", sym, e)   # мог исполниться в последнюю секунду
+                await asyncio.sleep(0.6)
+                final = await self.api.get_order(sym, oid)
+        except Exception:
+            log.exception("watch_pending %s", sym)
+        if self.pending.get(sym) is not p:
+            return
+        self.pending.pop(sym, None)
+
+        filled = float((final or {}).get("cumExecQty") or 0)
+        avg = float((final or {}).get("avgPrice") or 0) or res["limit_price"]
+        if filled > 0:
+            # позиция (полная или частичная) берётся на сопровождение: серверные SL/TP + авто-безубыток
+            self._register_position(sym, p["side"], avg, filled, sig_id=p["sid"], auto=p["auto"], sl_pct=p["sl_pct"])
+            partial = filled < p["qty"] * 0.999
+            better = (sig["price"] - avg) / sig["price"] * 100 * (1 if p["side"] == "Buy" else -1)
+            await self.tg.send_message(
+                f"{'🤖 АВТО: ' if p['auto'] else ''}✅ <b>{html.escape(sym)}</b>: вход на откате исполнен"
+                f"{' ЧАСТИЧНО (остаток отменён)' if partial else ''}\n"
+                f"Qty {filled:g}{f' из {p['qty']:g}' if partial else ''} @ {avg:g} — на {better:.2f}% выгоднее цены сигнала\n"
+                f"SL {self.api.fmt_price(sym, res['sl'])} | TP {self.api.fmt_price(sym, res['tp'])} | "
+                f"безубыток при +{config.BE_TRIGGER_PCT}%"
+            )
+        else:
+            await self.tg.send_message(
+                f"⌛ <b>{html.escape(sym)}</b>: откат до {self.api.fmt_price(sym, res['limit_price'])} не случился "
+                f"за {config.LIMIT_ORDER_TTL_SEC}с — ордер отменён, входа нет."
+            )
+
     def _register_position(
-        self, sym: str, side: str, entry: float, qty: float, sig_id: str = "", auto: bool = False
+        self, sym: str, side: str, entry: float, qty: float, sig_id: str = "", auto: bool = False,
+        sl_pct: float = 0.0,
     ) -> None:
         cur = self.positions.get(sym)
         if cur:
             if not cur["be_done"]:
                 cur["entry"], cur["qty"] = entry, qty
+            if auto:
+                cur["auto"] = True
+            if sig_id:
+                cur["sig"] = sig_id
+            if sl_pct:
+                cur["sl_pct"] = sl_pct
             return
         self.positions[sym] = {
             "side": side, "entry": entry, "qty": qty, "opened": time.time(),
-            "be_done": False, "be_busy": False, "sig": sig_id, "auto": auto,
+            "be_done": False, "be_busy": False, "sig": sig_id, "auto": auto, "sl_pct": sl_pct,
         }
 
     # ───────────── авто-безубыток ─────────────
@@ -1351,7 +1420,7 @@ class Bot:
             kind = "MANUAL"
         elif move is not None and move >= config.TP_PCT * 0.85:
             kind = "TP"
-        elif move is not None and move <= -config.SL_PCT * 0.85:
+        elif move is not None and move <= -(pos.get("sl_pct") or config.SL_MAX_PCT) * 0.85:
             kind = "SL"
         elif move is not None and pos["be_done"] and abs(move - config.BE_LOCK_PCT) <= 0.12:
             kind = "SL"

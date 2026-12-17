@@ -27,6 +27,7 @@ def build_chart(
     high4h: Optional[float],
     low4h: Optional[float],
     bars: int = 90,
+    limit_price: Optional[float] = None,
 ) -> bytes:
     """Возвращает PNG (bytes). Свечи 1m + объёмы + уровни 4H + вход/TP/SL."""
     data = candles[-bars:]
@@ -55,8 +56,9 @@ def build_chart(
         axv.bar(i, c["v"], width=0.7, color=color, alpha=0.7)
 
     # Диапазон по Y: свечи + план сделки; 4H уровни — только если рядом
-    lows = [min(c["l"] for c in data), sl_price, tp_price, signal_price]
-    highs = [max(c["h"] for c in data), sl_price, tp_price, signal_price]
+    extra = [limit_price] if limit_price else []
+    lows = [min(c["l"] for c in data), sl_price, tp_price, signal_price] + extra
+    highs = [max(c["h"] for c in data), sl_price, tp_price, signal_price] + extra
     near = signal_price * 0.03
     notes = []
     if high4h is not None:
@@ -83,7 +85,8 @@ def build_chart(
 
     hline(high4h, "#ffa726", "4H High")
     hline(low4h, "#ab47bc", "4H Low")
-    hline(signal_price, "#ffffff", "ENTRY", style="-", width=1.0)
+    hline(signal_price, "#ffffff", "SIGNAL", style="-", width=1.0)
+    hline(limit_price, "#26c6da", "LIMIT", style="-.", width=1.3)
     hline(tp_price, "#00e676", "TP")
     hline(sl_price, "#ff1744", "SL")
 
