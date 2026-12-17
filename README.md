@@ -25,7 +25,12 @@ Vision AI (Gemini) и управление сделками кнопками в 
 Чтобы переключаться кнопкой, добавьте ключи второго режима: `BYBIT_LIVE_API_KEY/SECRET`
 (или `BYBIT_DEMO_API_KEY/SECRET`). Режим LIVE после рестарта не сохраняется.
 
-### Модели AI
+### Оценка сигнала
+`AI_MODE=score` (по умолчанию) — детерминированный скоринг 0–10 из метрик (запас до 4H уровня, откат,
+дельта, сила vs BTC, стакан, фандинг), см. `scoring.py`. Пороги: `SCORE_APPROVE_MIN`, `SCORE_CAUTION_MIN`.
+`AI_MODE=gemini` — Vision AI, `AI_MODE=off` — без оценки. Эффективность проверяйте кнопкой «Бэктест».
+
+### Модели AI (только при AI_MODE=gemini)
 По умолчанию `GEMINI_MODEL=gemini-3.8-flash`, `GEMINI_FALLBACK_MODEL=gemini-4-hydrogen`.
 Если эти переменные заданы в Railway Variables — они перекрывают значения из config.py.
 

@@ -21,6 +21,7 @@ import websockets
 import backtest
 import config
 import context_analyzer as ctx
+import scoring
 from ai_reviewer import AIReviewer, build_summary
 from bybit_api import BybitClient, BybitError
 from chart_builder import build_chart
@@ -333,7 +334,12 @@ class Bot:
             log.warning("BYBIT_API_KEY/SECRET не заданы — торговля кнопками недоступна")
 
         mode = "MAINNET ⚠️" if self.live else "DEMO"
-        ai_txt = f"AI: {'on (' + ' → '.join(config.GEMINI_MODELS) + ')' if self.ai.enabled else 'off'}"
+        if config.AI_MODE == "score":
+            ai_txt = f"Скоринг: on (APPROVE ≥{config.SCORE_APPROVE_MIN}, REJECT <{config.SCORE_CAUTION_MIN})"
+        elif config.AI_MODE == "gemini":
+            ai_txt = f"AI: {'on (' + ' → '.join(config.GEMINI_MODELS) + ')' if self.ai.enabled else 'off'}"
+        else:
+            ai_txt = "AI/скоринг: off"
         await self.tg.send_message(
             f"🚀 <b>inflow_scanner_v4_full</b> запущен\n"
             f"Режим: <b>{mode}</b> | пар: {len(self.symbols)} | {ai_txt}\n"
@@ -599,14 +605,21 @@ class Bot:
                 "symbol": sym, "side": side, "price": price, "ts": time.time(), "entered": False,
                 "mode": self.mode_key,
             }
-            self._log_signal(sid, sig, None)
 
-            # AI стартует параллельно: карточка уходит сразу, оценка дописывается позже
+            # скоринг считается мгновенно; Gemini (если AI_MODE=gemini) стартует параллельно
+            ai_res: Optional[Dict[str, Any]] = None
             ai_task = None
-            if self.ai.enabled:
+            if config.AI_MODE == "score":
+                ai_res = scoring.score_signal(sig, wick, levels, wall)
+            elif config.AI_MODE == "gemini" and self.ai.enabled:
                 ai_task = asyncio.create_task(self.ai.review(img, build_summary(sig, wick, levels, wall, plan)))
+            self._log_signal(sid, sig, ai_res)
 
-            caption = self._caption(sig, wick, levels, wall, None, plan)
+            if ai_res and ai_res["action"] == "REJECT" and config.AI_BLOCK_ON_REJECT:
+                log.info("%s отсеян скорингом: %s", sym, ai_res["verdict"])
+                return
+
+            caption = self._caption(sig, wick, levels, wall, ai_res, plan)
             side_txt = "LONG" if side == "Buy" else "SHORT"
             notional = int(config.MARGIN_USDT * config.LEVERAGE)
             markup = {
@@ -622,13 +635,13 @@ class Bot:
                 asyncio.create_task(self._ai_followup(sid, ai_task, sig, wick, levels, wall, plan, sent))
 
             if self.auto and self.api.has_keys:
-                ai_res = None
-                if ai_task is not None:  # в авто-режиме даём AI короткое окно, чтобы успел отсеять REJECT
+                auto_res = ai_res
+                if ai_task is not None and config.AUTO_AI_WAIT_SEC > 0:  # Gemini: короткое окно, чтобы успел отсеять REJECT
                     try:
-                        ai_res = await asyncio.wait_for(asyncio.shield(ai_task), config.AUTO_AI_WAIT_SEC)
+                        auto_res = await asyncio.wait_for(asyncio.shield(ai_task), config.AUTO_AI_WAIT_SEC)
                     except Exception:
-                        ai_res = None
-                await self._auto_enter(sid, ai_res, sent)
+                        auto_res = None
+                await self._auto_enter(sid, auto_res, sent)
         except Exception:
             log.exception("process_signal %s", sym)
         finally:
@@ -685,7 +698,8 @@ class Bot:
         )
         if ai_res:
             mark = {"APPROVE": "✅", "CAUTION": "⚠️", "REJECT": "⛔"}[ai_res["action"]]
-            head = f"🤖 AI {ai_res['score']}/10 {mark} {ai_res['action']}: "
+            label = "📐 Скоринг" if ai_res.get("model") == "score" else "🤖 AI"
+            head = f"{label} {ai_res['score']}/10 {mark} {ai_res['action']}: "
             base_len = len("\n".join(lines + [plan_line])) + len(head) + 40
             room = max(1000 - base_len, 60)
             verdict = ai_res["verdict"]
@@ -970,7 +984,9 @@ class Bot:
     async def _auto_enter(self, sid: str, ai_res: Optional[Dict[str, Any]], sent: Optional[dict]) -> None:
         sig = self.signals[sid]
         if ai_res and ai_res["action"] == "REJECT" and config.AUTO_SKIP_AI_REJECT:
-            await self.tg.send_message(f"🤖 Авто-вход {html.escape(sig['symbol'])} пропущен: AI вынес REJECT.")
+            await self.tg.send_message(
+                f"🤖 Авто-вход {html.escape(sig['symbol'])} пропущен: вердикт REJECT ({ai_res.get('score', '?')}/10)."
+            )
             return
         chat_id = (sent or {}).get("chat", {}).get("id", self.tg.chat)
         message_id = (sent or {}).get("message_id")

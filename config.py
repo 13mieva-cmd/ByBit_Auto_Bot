@@ -102,9 +102,18 @@ BLOCK_ON_WALL = True                   # отсекать сигналы со в
 BLOCK_ON_LEVEL_ROOM = False            # True -> отсекать, если до 4H уровня мало места
 AI_BLOCK_ON_REJECT = False             # True -> не слать карточки с вердиктом REJECT
 
-# ───────────────────────── Vision AI (Уровень 3) ─────────────────────────
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
-GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash")
+# ───────────────────────── Оценка сигнала (Уровень 3) ─────────────────────────
+# "score"  — детерминированный скоринг по метрикам (мгновенно, без внешних вызовов) — по умолчанию
+# "gemini" — Vision AI по графику (медленнее, зависит от Google)
+# "off"    — без оценки
+AI_MODE = os.getenv("AI_MODE", "score").strip().lower()
+SCORE_APPROVE_MIN = 7                  # >= 7 баллов из 10 -> APPROVE
+SCORE_CAUTION_MIN = 5                  # < 5 -> REJECT, между -> CAUTION
+FUNDING_WARN = 0.0004                  # фандинг (в долях), при котором штраф −1 балл (0.04%)
+
+# ───────────────────────── Vision AI (используется при AI_MODE=gemini) ─────────────────────────
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-4-hydrogen")
 GEMINI_FALLBACK_MODEL_2 = os.getenv("GEMINI_FALLBACK_MODEL_2", "gemini-3.6-flash")  # стабильная, на случай 503 у двух первых
 GEMINI_MODELS = [m for m in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_FALLBACK_MODEL_2) if m]
 AI_TIMEOUT_SEC = 30                    # на один запрос к модели (карточку это не задерживает)
@@ -133,7 +142,7 @@ LOG_FILE = os.getenv("LOG_FILE", "bot.log")
 DATA_FILE = os.getenv("DATA_FILE") or os.path.join(os.path.dirname(STATE_FILE), "data.json")  # история сделок/сигналов, настройки
 
 # ───────────────────────── Авто-торговля ─────────────────────────
-AUTO_AI_WAIT_SEC = 10                  # сколько авто-режим ждёт AI перед входом (не успел — входим без него)
+AUTO_AI_WAIT_SEC = 0                   # только для AI_MODE=gemini: сколько авто-режим ждёт AI перед входом (0 = не ждать)
 AUTO_SKIP_AI_REJECT = True             # в авто-режиме не входить, если AI вынес вердикт REJECT
 
 # ───────────────────────── Бэктест (кнопка «Бэктест») ─────────────────────────

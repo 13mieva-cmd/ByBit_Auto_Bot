@@ -66,6 +66,8 @@ class AIReviewer:
     def __init__(self) -> None:
         self.client = None
         self._blocked_until = 0.0
+        if config.AI_MODE != "gemini":
+            return
         if config.GEMINI_API_KEY and genai is not None:
             try:
                 self.client = genai.Client(api_key=config.GEMINI_API_KEY)

@@ -82,10 +82,10 @@ def format_report(
 
     groups: Dict[str, List[Dict[str, Any]]] = {}
     for r in done:
-        groups.setdefault(r.get("ai") or "без AI", []).append(r)
-    if len(groups) > 1 or "без AI" not in groups:
-        lines.append("\n<b>По вердикту AI:</b>")
-        for key in ("APPROVE", "CAUTION", "REJECT", "без AI"):
+        groups.setdefault(r.get("ai") or "без оценки", []).append(r)
+    if len(groups) > 1 or "без оценки" not in groups:
+        lines.append("\n<b>По вердикту скоринга/AI:</b>")
+        for key in ("APPROVE", "CAUTION", "REJECT", "без оценки"):
             if key in groups:
                 lines.append(f"• {key}: {_line(groups[key], fee_pct, notional)}")
 
