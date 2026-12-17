@@ -1,0 +1,113 @@
+"""inflow_scanner_v4_full — конфигурация.
+
+Ключи берутся из .env, все параметры стратегии/рисков собраны здесь.
+"""
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def _bool(name: str, default: bool) -> bool:
+    v = os.getenv(name)
+    if v is None:
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# ───────────────────────── Ключи ─────────────────────────
+BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()
+BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+
+# ───────────────────────── Режим / эндпоинты ─────────────────────────
+# True  -> Bybit Demo Trading, False -> Mainnet (реальные деньги!)
+USE_DEMO = _bool("USE_DEMO", True)
+
+if USE_DEMO:
+    REST_URL = "https://api-demo.bybit.com"
+    WS_PRIVATE_URL = "wss://stream-demo.bybit.com/v5/private"
+else:
+    REST_URL = "https://api.bybit.com"
+    WS_PRIVATE_URL = "wss://stream.bybit.com/v5/private"
+
+# Публичный поток котировок у Demo и Mainnet общий (у Demo отдельного публичного WS нет)
+WS_PUBLIC_URL = "wss://stream.bybit.com/v5/public/linear"
+
+CATEGORY = "linear"
+BTC_SYMBOL = "BTCUSDT"
+
+# ───────────────────────── Отбор пар ─────────────────────────
+MIN_TURNOVER_24H = 40_000_000          # USDT
+STABLE_BASES = {
+    "USDC", "USDE", "FDUSD", "TUSD", "DAI", "USDD", "USDP", "PYUSD",
+    "BUSD", "USTC", "EURI", "USD1", "RLUSD", "FRAX", "LUSD", "GUSD",
+}
+REFRESH_TICKERS_SEC = 300              # обновление turnover24h / fundingRate
+
+# ───────────────────────── Триггеры импульса ─────────────────────────
+IMPULSE_WINDOW_SEC = 4
+BASE_WINDOW_SEC = 300
+MIN_WARMUP_SEC = 120                   # минимум истории по монете перед сигналами
+MIN_TRADES_IN_WINDOW = 5
+
+VOL_SPIKE_MULT = 8.0                   # объём 4с >= 8x от среднего окна 4с за 5 мин
+MIN_VOLUME_USD = 60_000.0              # и не менее $60k за 4с
+MIN_DELTA_SHARE = 0.75                 # >= 75% объёма в одну сторону
+MIN_PRICE_MOVE_PCT = 0.45              # импульс цены за 4с, %
+MAX_PRICE_MOVE_PCT = 1.80
+
+BTC_GUARD_WINDOW_SEC = 120
+BTC_GUARD_PCT = 0.25                   # запрет LONG при BTC <= -0.25%, SHORT при >= +0.25% за 2 мин
+REL_STRENGTH_PCT = 0.35                # альт обгоняет BTC минимум на 0.35% за 4с
+MAX_FUNDING_ABS = 0.0008               # 0.08% (в долях)
+SIGNAL_COOLDOWN_SEC = 4 * 60
+
+# ───────────────────────── Контекст (Уровень 2) ─────────────────────────
+ANTI_WICK_MAX_PULLBACK = 0.25          # откат от пика импульса <= 25% амплитуды
+LEVELS_LOOKBACK_MIN = 240              # 4H на 1m свечах
+ORDERBOOK_LIMIT = 25
+WALL_RANGE_PCT = 0.40                  # ищем плиту в пределах 0.4% на пути цены
+WALL_MULT = 8.0                        # плита >= 8x среднего уровня
+LEVEL_MIN_ROOM_PCT = 0.90              # запас хода до 4H уровня (предупреждение)
+
+BLOCK_ON_WICK = True                   # отсекать сигналы с откатом (сквиз)
+BLOCK_ON_WALL = True                   # отсекать сигналы со встречной плитой
+BLOCK_ON_LEVEL_ROOM = False            # True -> отсекать, если до 4H уровня мало места
+AI_BLOCK_ON_REJECT = False             # True -> не слать карточки с вердиктом REJECT
+
+# ───────────────────────── Vision AI (Уровень 3) ─────────────────────────
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-pro")
+GEMINI_MODELS = [m for m in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL) if m]
+AI_TIMEOUT_SEC = 30
+AI_BACKOFF_SEC = 90                    # пауза AI после 429 / сбоя всех моделей
+
+# ───────────────────────── Торговля / риск ─────────────────────────
+LEVERAGE = 5
+MARGIN_USDT = 20.0                     # 20 * 5x = $100 номинал
+SLIPPAGE_PCT = 0.15                    # допуск IOC-лимитки
+TP_PCT = 1.10
+SL_PCT = 0.45
+MAX_POSITIONS = 2
+SIGNAL_TTL_SEC = 90                    # сколько живёт кнопка «ВОЙТИ»
+MAX_ENTRY_DRIFT_PCT = 0.30             # не входить, если цена ушла от сигнала дальше
+
+BE_TRIGGER_PCT = 0.50                  # при +0.50% переносим SL
+BE_LOCK_PCT = 0.15                     # на +0.15% от входа (покрытие комиссий)
+
+KILL_DAILY_LOSS_USDT = 15.0
+KILL_CONSEC_STOPS = 3
+
+STATE_FILE = os.getenv("STATE_FILE", "state.json")   # на Railway -> /data/state.json (Volume)
+LOG_FILE = os.getenv("LOG_FILE", "bot.log")
