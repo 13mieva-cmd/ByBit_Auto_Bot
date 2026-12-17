@@ -113,43 +113,60 @@ class AIReviewer:
             "action": action,
         }
 
+    @staticmethod
+    def _gen_config(use_thinking: bool):
+        """Конфиг запроса. Для Gemini 3.x/4 просим LOW-thinking: быстрее и не съедает лимит токенов."""
+        kwargs: Dict[str, Any] = dict(
+            system_instruction=SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            temperature=0.2,
+            max_output_tokens=config.AI_MAX_OUTPUT_TOKENS,
+        )
+        if use_thinking:
+            try:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
+            except Exception:  # старая версия google-genai без thinking_level
+                pass
+        return types.GenerateContentConfig(**kwargs)
+
     async def review(self, img_bytes: bytes, summary: str) -> Optional[Dict[str, Any]]:
         if not self.client or types is None:
             return None
         if time.time() < self._blocked_until:
             return None
 
+        contents = [
+            types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
+            "Сводка метрик сигнала:\n" + summary,
+        ]
         for model in config.GEMINI_MODELS:
-            try:
-                resp = await asyncio.wait_for(
-                    self.client.aio.models.generate_content(
-                        model=model,
-                        contents=[
-                            types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
-                            "Сводка метрик сигнала:\n" + summary,
-                        ],
-                        config=types.GenerateContentConfig(
-                            system_instruction=SYSTEM_PROMPT,
-                            response_mime_type="application/json",
-                            temperature=0.2,
-                            max_output_tokens=700,
+            for use_thinking in (True, False):
+                try:
+                    resp = await asyncio.wait_for(
+                        self.client.aio.models.generate_content(
+                            model=model, contents=contents, config=self._gen_config(use_thinking),
                         ),
-                    ),
-                    timeout=config.AI_TIMEOUT_SEC,
-                )
-                data = self._parse(getattr(resp, "text", None))
-                if data:
-                    data["model"] = model
-                    return data
-                log.warning("AI (%s): не удалось разобрать ответ", model)
-            except asyncio.TimeoutError:
-                log.warning("AI (%s): таймаут", model)
-            except Exception as e:
-                msg = str(e)
-                if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper():
-                    log.warning("AI (%s): лимит бесплатного тарифа (429)", model)
-                else:
-                    log.warning("AI (%s): %s", model, msg[:200])
+                        timeout=config.AI_TIMEOUT_SEC,
+                    )
+                    data = self._parse(getattr(resp, "text", None))
+                    if data:
+                        data["model"] = model
+                        return data
+                    log.warning("AI (%s): не удалось разобрать ответ", model)
+                    break
+                except asyncio.TimeoutError:
+                    log.warning("AI (%s): таймаут", model)
+                    break
+                except Exception as e:
+                    msg = str(e)
+                    if use_thinking and "thinking" in msg.lower():
+                        log.info("AI (%s): thinking_level не принят, повтор без него", model)
+                        continue
+                    if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper():
+                        log.warning("AI (%s): лимит бесплатного тарифа (429)", model)
+                    else:
+                        log.warning("AI (%s): %s", model, msg[:200])
+                    break
         # все модели не ответили — не долбим API какое-то время
         self._blocked_until = time.time() + config.AI_BACKOFF_SEC
         return None

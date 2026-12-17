@@ -36,14 +36,24 @@ def _dstr(d: Decimal) -> str:
 
 class BybitClient:
     def __init__(self) -> None:
-        self.base = config.REST_URL
-        self.key = config.BYBIT_API_KEY
-        self.secret = config.BYBIT_API_SECRET
         self.recv_window = "5000"
         self.session: Optional[aiohttp.ClientSession] = None
         self.instruments: Dict[str, Dict[str, Any]] = {}
         self.time_offset_ms = 0
         self._margin_ready: set = set()
+        self.live = not config.USE_DEMO
+        self.set_mode(self.live)
+
+    def set_mode(self, live: bool) -> None:
+        """Переключает клиента между Demo и Mainnet (URL + ключи)."""
+        self.live = live
+        if live:
+            self.base, self.ws_private_url = config.LIVE_REST_URL, config.LIVE_WS_PRIVATE_URL
+            self.key, self.secret = config.LIVE_API_KEY, config.LIVE_API_SECRET
+        else:
+            self.base, self.ws_private_url = config.DEMO_REST_URL, config.DEMO_WS_PRIVATE_URL
+            self.key, self.secret = config.DEMO_API_KEY, config.DEMO_API_SECRET
+        self._margin_ready.clear()
 
     # ───────────── жизненный цикл ─────────────
     async def start(self) -> None:
@@ -205,11 +215,17 @@ class BybitClient:
             raise BybitError(-4, f"нет тикера {symbol}", "/v5/market/tickers")
         return lst[0]
 
-    async def get_klines(self, symbol: str, interval: str = "1", limit: int = 240) -> List[Dict[str, float]]:
+    async def get_klines(
+        self, symbol: str, interval: str = "1", limit: int = 240,
+        start: Optional[int] = None, end: Optional[int] = None,
+    ) -> List[Dict[str, float]]:
         res = await self._request(
             "GET",
             "/v5/market/kline",
-            {"category": config.CATEGORY, "symbol": symbol, "interval": interval, "limit": limit},
+            {
+                "category": config.CATEGORY, "symbol": symbol, "interval": interval, "limit": limit,
+                "start": start, "end": end,
+            },
         )
         rows = res.get("list", [])
         candles = [

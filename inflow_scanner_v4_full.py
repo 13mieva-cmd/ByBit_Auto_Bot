@@ -18,6 +18,7 @@ from typing import Any, Deque, Dict, List, Optional
 import aiohttp
 import websockets
 
+import backtest
 import config
 import context_analyzer as ctx
 from ai_reviewer import AIReviewer, build_summary
@@ -25,6 +26,33 @@ from bybit_api import BybitClient, BybitError
 from chart_builder import build_chart
 
 log = logging.getLogger("bot")
+
+# Постоянная клавиатура внизу чата (тексты кнопок = команды)
+BTN = {
+    "status": "Статус", "stats": "Статистика", "trades": "Мои сделки", "backtest": "Бэктест",
+    "auto_on": "Подключить авто-торговлю", "auto_off": "Отключить авто-торговлю",
+    "live_on": "Включить live trading", "live_off": "Выключить live trading",
+    "exited": "Я вышел", "reset": "Сброс",
+}
+MAIN_KEYBOARD = {
+    "keyboard": [
+        [{"text": BTN["status"]}, {"text": BTN["stats"]}],
+        [{"text": BTN["trades"]}, {"text": BTN["backtest"]}],
+        [{"text": BTN["auto_on"]}, {"text": BTN["auto_off"]}],
+        [{"text": BTN["live_on"]}, {"text": BTN["live_off"]}],
+        [{"text": BTN["exited"]}, {"text": BTN["reset"]}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+KIND_LABEL = {"TP": "TP", "SL": "SL", "MANUAL": "вручную", "OTHER": "закрыта"}
+
+
+def confirm_markup(action: str) -> dict:
+    return {"inline_keyboard": [[
+        {"text": "✅ Да, подтверждаю", "callback_data": f"do:{action}"},
+        {"text": "❌ Отмена", "callback_data": "no:"},
+    ]]}
 
 
 # ═════════════════════════ Буфер сделок по символу ═════════════════════════
@@ -169,17 +197,50 @@ class Bot:
 
         self.entry_lock = asyncio.Lock()
         self.chart_lock = asyncio.Lock()
+        self._ws_restart = asyncio.Event()
+        self._bt_running = False
+
+        self.live = not config.USE_DEMO
+        self.api.set_mode(self.live)
+        self.store = self._load_store()
         self.state = self._load_state()
+
+        routes = {
+            self.cmd_status: ("/status", BTN["status"]),
+            self.cmd_stats: ("/stats", BTN["stats"]),
+            self.cmd_trades: ("/trades", BTN["trades"]),
+            self.cmd_backtest: ("/backtest", BTN["backtest"]),
+            self.cmd_auto_on: ("/auto_on", BTN["auto_on"]),
+            self.cmd_auto_off: ("/auto_off", BTN["auto_off"]),
+            self.cmd_live_on: ("/live_on", BTN["live_on"]),
+            self.cmd_live_off: ("/live_off", BTN["live_off"]),
+            self.cmd_exited: ("/exited", BTN["exited"]),
+            self.cmd_reset: ("/reset", BTN["reset"]),
+            self.cmd_unlock: ("/unlock",),
+            self.cmd_menu: ("/start", "/menu"),
+        }
+        self.commands = {name.lower(): fn for fn, names in routes.items() for name in names}
 
     # ───────────── состояние / Kill-Switch ─────────────
     @staticmethod
     def _today() -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+    @property
+    def mode_key(self) -> str:
+        return "live" if self.live else "demo"
+
+    @property
+    def auto(self) -> bool:
+        return bool(self.store["auto"].get(self.mode_key))
+
+    def _state_path(self) -> str:
+        return config.STATE_FILE + (".live" if self.live else "")
+
     def _load_state(self) -> Dict[str, Any]:
         default = {"date": self._today(), "pnl": 0.0, "consec": 0, "killed": False, "reason": ""}
         try:
-            with open(config.STATE_FILE, "r", encoding="utf-8") as f:
+            with open(self._state_path(), "r", encoding="utf-8") as f:
                 st = json.load(f)
             if st.get("date") == self._today():
                 default.update(st)
@@ -189,10 +250,30 @@ class Bot:
 
     def _save_state(self) -> None:
         try:
-            with open(config.STATE_FILE, "w", encoding="utf-8") as f:
+            with open(self._state_path(), "w", encoding="utf-8") as f:
                 json.dump(self.state, f)
         except OSError as e:
             log.warning("Не удалось сохранить state: %s", e)
+
+    def _load_store(self) -> Dict[str, Any]:
+        store: Dict[str, Any] = {"auto": {"demo": False, "live": False}, "trades": [], "signals": []}
+        try:
+            with open(config.DATA_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                store["auto"].update(data.get("auto") or {})
+                store["trades"] = list(data.get("trades") or [])
+                store["signals"] = list(data.get("signals") or [])
+        except (OSError, json.JSONDecodeError):
+            pass
+        return store
+
+    def _save_store(self) -> None:
+        try:
+            with open(config.DATA_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.store, f, ensure_ascii=False)
+        except OSError as e:
+            log.warning("Не удалось сохранить data: %s", e)
 
     def _roll_day(self) -> None:
         if self.state.get("date") != self._today():
@@ -240,14 +321,16 @@ class Bot:
         else:
             log.warning("BYBIT_API_KEY/SECRET не заданы — торговля кнопками недоступна")
 
-        mode = "DEMO" if config.USE_DEMO else "MAINNET ⚠️"
-        ai_txt = f"AI: {'on (' + config.GEMINI_MODELS[0] + ')' if self.ai.enabled else 'off'}"
+        mode = "MAINNET ⚠️" if self.live else "DEMO"
+        ai_txt = f"AI: {'on (' + ' → '.join(config.GEMINI_MODELS) + ')' if self.ai.enabled else 'off'}"
         await self.tg.send_message(
             f"🚀 <b>inflow_scanner_v4_full</b> запущен\n"
             f"Режим: <b>{mode}</b> | пар: {len(self.symbols)} | {ai_txt}\n"
+            f"Авто-торговля: {'🤖 ВКЛ' if self.auto else 'выкл'}\n"
             f"Плечо {config.LEVERAGE}x, маржа {config.MARGIN_USDT:g} USDT, TP +{config.TP_PCT}% / SL -{config.SL_PCT}%\n"
-            f"Kill-Switch: {'🛑 АКТИВЕН — ' + self.state['reason'] if self.state['killed'] else 'ок'}\n"
-            f"Команды: /status, /unlock"
+            f"Kill-Switch: {'🛑 АКТИВЕН — ' + html.escape(self.state['reason']) if self.state['killed'] else 'ок'}\n"
+            f"Управление — кнопками внизу.",
+            reply_markup=MAIN_KEYBOARD,
         )
 
     async def run(self) -> None:
@@ -256,9 +339,8 @@ class Bot:
             asyncio.create_task(self.public_ws_loop(), name="public_ws"),
             asyncio.create_task(self.housekeeping_loop(), name="housekeeping"),
             asyncio.create_task(self.telegram_loop(), name="telegram"),
+            asyncio.create_task(self.private_ws_loop(), name="private_ws"),
         ]
-        if self.api.has_keys:
-            tasks.append(asyncio.create_task(self.private_ws_loop(), name="private_ws"))
         try:
             await asyncio.gather(*tasks)
         finally:
@@ -509,7 +591,11 @@ class Bot:
                     return
 
             sid = uuid.uuid4().hex[:8]
-            self.signals[sid] = {"symbol": sym, "side": side, "price": price, "ts": time.time(), "entered": False}
+            self.signals[sid] = {
+                "symbol": sym, "side": side, "price": price, "ts": time.time(), "entered": False,
+                "mode": self.mode_key,
+            }
+            self._log_signal(sid, sig, ai_res)
 
             caption = self._caption(sig, wick, levels, wall, ai_res, plan)
             side_txt = "LONG" if side == "Buy" else "SHORT"
@@ -520,7 +606,10 @@ class Bot:
                     [{"text": "🛑 ЗАКРЫТЬ СДЕЛКУ", "callback_data": f"close:{sid}"}],
                 ]
             }
-            await self.tg.send_photo(img, caption, markup)
+            sent = await self.tg.send_photo(img, caption, markup)
+
+            if self.auto and self.api.has_keys:
+                await self._auto_enter(sid, ai_res, sent)
         except Exception:
             log.exception("process_signal %s", sym)
         finally:
@@ -585,57 +674,402 @@ class Bot:
     async def handle_message(self, msg: Dict[str, Any]) -> None:
         if not self._authorized(msg.get("chat", {}).get("id")):
             return
-        text = (msg.get("text") or "").strip().lower()
-        if text.startswith("/status"):
-            self._roll_day()
-            st = self.state
-            pos_txt = "\n".join(
-                f"• {s} {'LONG' if p['side'] == 'Buy' else 'SHORT'} @ {p['entry']:g} "
-                f"{'(БУ)' if p['be_done'] else ''}" for s, p in self.positions.items()
-            ) or "нет"
-            await self.tg.send_message(
-                f"📊 <b>Статус</b> ({'DEMO' if config.USE_DEMO else 'MAINNET'})\n"
-                f"PnL за день: {st['pnl']:+.2f} USDT (лимит -{config.KILL_DAILY_LOSS_USDT:g})\n"
-                f"Стопов подряд: {st['consec']}/{config.KILL_CONSEC_STOPS}\n"
-                f"Kill-Switch: {'🛑 ' + st['reason'] if st['killed'] else 'выключен'}\n"
-                f"Позиции:\n{pos_txt}"
-            )
-        elif text.startswith("/unlock"):
-            self.state.update({"killed": False, "reason": "", "consec": 0})
-            self._save_state()
-            await self.tg.send_message("🔓 Kill-Switch снят вручную (дневной PnL сохранён).")
-        elif text.startswith("/start"):
-            await self.tg.send_message("Бот работает. Команды: /status, /unlock")
+        raw = (msg.get("text") or "").strip().lower()
+        if not raw:
+            return
+        cmd = raw.split()[0].split("@")[0] if raw.startswith("/") else raw
+        handler = self.commands.get(cmd)
+        if not handler:
+            return
+        try:
+            await handler()
+        except BybitError as e:
+            await self.tg.send_message(f"❌ {html.escape(str(e))}")
+        except Exception as e:
+            log.exception("команда %s", cmd)
+            await self.tg.send_message(f"❌ Ошибка: {html.escape(str(e))}")
 
     async def handle_callback(self, cb: Dict[str, Any]) -> None:
         cb_id = cb["id"]
         message = cb.get("message") or {}
         chat_id = message.get("chat", {}).get("id")
+        message_id = message.get("message_id")
         if not self._authorized(chat_id):
             await self.tg.answer_callback(cb_id, "Нет доступа", True)
             return
-        action, _, sid = (cb.get("data") or "").partition(":")
-        sig = self.signals.get(sid)
-        if not sig:
-            await self.tg.answer_callback(cb_id, "Сигнал устарел", True)
-            return
-        await self.tg.answer_callback(cb_id, "Выполняю...")
+        action, _, arg = (cb.get("data") or "").partition(":")
         try:
+            if action == "no":
+                await self.tg.answer_callback(cb_id, "Отменено")
+                if message_id is not None:
+                    await self.tg.edit_markup(chat_id, message_id, {"inline_keyboard": []})
+                return
+            if action == "do":
+                await self.tg.answer_callback(cb_id, "Выполняю...")
+                if message_id is not None:
+                    await self.tg.edit_markup(chat_id, message_id, {"inline_keyboard": []})
+                await self.run_confirmed(arg)
+                return
+            if action == "closepos":
+                await self.tg.answer_callback(cb_id, "Закрываю...")
+                await self.api.close_position_market(arg)
+                await self.tg.send_message(f"🛑 {html.escape(arg)}: отправлен рыночный reduceOnly-ордер на закрытие.")
+                return
+
+            sig = self.signals.get(arg)
+            if not sig:
+                await self.tg.answer_callback(cb_id, "Сигнал устарел", True)
+                return
+            await self.tg.answer_callback(cb_id, "Выполняю...")
             if action == "enter":
-                await self.enter_trade(sid, sig, chat_id, message.get("message_id"))
+                await self.enter_trade(arg, sig, chat_id, message_id)
             elif action == "close":
                 await self.close_trade(sig)
         except BybitError as e:
-            await self.tg.send_message(f"❌ <b>{html.escape(sig['symbol'])}</b>: {html.escape(str(e))}")
+            await self.tg.send_message(f"❌ {html.escape(str(e))}")
         except Exception as e:
             log.exception("callback %s", action)
             await self.tg.send_message(f"❌ Ошибка: {html.escape(str(e))}")
 
+    async def run_confirmed(self, what: str) -> None:
+        if what == "live_on":
+            await self._switch_mode(True)
+        elif what == "auto_on":
+            await self._set_auto(True)
+        elif what == "reset":
+            await self._do_reset()
+
+    # ───────────── кнопки меню ─────────────
+    async def cmd_menu(self) -> None:
+        await self.tg.send_message("Меню управления — кнопки внизу.", reply_markup=MAIN_KEYBOARD)
+
+    async def cmd_status(self) -> None:
+        self._roll_day()
+        st = self.state
+        pos_txt = "\n".join(
+            f"• {s} {'LONG' if p['side'] == 'Buy' else 'SHORT'} @ {p['entry']:g} "
+            f"{'(БУ)' if p['be_done'] else ''}{' 🤖' if p.get('auto') else ''}" for s, p in self.positions.items()
+        ) or "нет"
+        await self.tg.send_message(
+            f"📊 <b>Статус</b> ({'MAINNET ⚠️' if self.live else 'DEMO'})\n"
+            f"Авто-торговля: {'🤖 ВКЛ' if self.auto else 'выкл'}\n"
+            f"PnL за день: {st['pnl']:+.2f} USDT (лимит -{config.KILL_DAILY_LOSS_USDT:g})\n"
+            f"Стопов подряд: {st['consec']}/{config.KILL_CONSEC_STOPS}\n"
+            f"Kill-Switch: {'🛑 ' + html.escape(st['reason']) if st['killed'] else 'выключен'}\n"
+            f"Позиции:\n{pos_txt}"
+        )
+
+    @staticmethod
+    def _agg(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+        wins = [t["pnl"] for t in trades if t["pnl"] > 0]
+        losses = [t["pnl"] for t in trades if t["pnl"] < 0]
+        n = len(trades)
+        gl = -sum(losses)
+        return {
+            "n": n, "w": len(wins), "pnl": sum(t["pnl"] for t in trades),
+            "wr": len(wins) / n * 100 if n else 0.0,
+            "avg_w": sum(wins) / len(wins) if wins else 0.0,
+            "avg_l": sum(losses) / len(losses) if losses else 0.0,
+            "pf": sum(wins) / gl if gl > 0 else None,
+        }
+
+    async def cmd_stats(self) -> None:
+        trades = [t for t in self.store["trades"] if t.get("mode") == self.mode_key and t.get("pnl_known", True)]
+        mode = "MAINNET ⚠️" if self.live else "DEMO"
+        if not trades:
+            await self.tg.send_message(f"📈 <b>Статистика</b> ({mode})\nЗакрытых сделок пока нет.")
+            return
+        today = self._today()
+        day = [t for t in trades if datetime.fromtimestamp(t["ts"], timezone.utc).strftime("%Y-%m-%d") == today]
+        a, d = self._agg(trades), self._agg(day)
+        kinds = {k: sum(1 for t in trades if t["kind"] == k) for k in KIND_LABEL}
+        auto_t = [t for t in trades if t.get("auto")]
+        hand_t = [t for t in trades if not t.get("auto")]
+        best = max(trades, key=lambda t: t["pnl"])
+        worst = min(trades, key=lambda t: t["pnl"])
+        pf = f"{a['pf']:.2f}" if a["pf"] is not None else "∞"
+        await self.tg.send_message(
+            f"📈 <b>Статистика</b> ({mode})\n"
+            f"Сегодня: {d['n']} сд. | WR {d['wr']:.0f}% | PnL {d['pnl']:+.2f} USDT\n"
+            f"Всего: {a['n']} сд. | WR {a['wr']:.0f}% | PnL <b>{a['pnl']:+.2f} USDT</b>\n"
+            f"Профит-фактор {pf} | ср. плюс {a['avg_w']:+.2f} / ср. минус {a['avg_l']:+.2f}\n"
+            f"Выходы: TP {kinds['TP']} · SL {kinds['SL']} · вручную {kinds['MANUAL']} · прочее {kinds['OTHER']}\n"
+            f"🤖 Авто: {len(auto_t)} сд., {self._agg(auto_t)['pnl']:+.2f} USDT | "
+            f"✋ Вручную: {len(hand_t)} сд., {self._agg(hand_t)['pnl']:+.2f} USDT\n"
+            f"Лучшая: {html.escape(best['symbol'])} {best['pnl']:+.2f} | худшая: {html.escape(worst['symbol'])} {worst['pnl']:+.2f}"
+        )
+
+    async def cmd_trades(self) -> None:
+        lines: List[str] = []
+        rows: List[List[dict]] = []
+        if self.api.has_keys:
+            try:
+                positions = await self.api.get_positions()
+            except BybitError as e:
+                positions = None
+                lines.append(f"⚠️ Не удалось получить позиции: {html.escape(str(e))}")
+            if positions is not None:
+                if positions:
+                    lines.append("<b>Открытые позиции</b>")
+                else:
+                    lines.append("Открытых позиций нет.")
+                for p in positions:
+                    sym = p["symbol"]
+                    side = "LONG" if p["side"] == "Buy" else "SHORT"
+                    upnl = float(p.get("unrealisedPnl") or 0)
+                    lines.append(
+                        f"• <b>{html.escape(sym)}</b> {side} {p['size']} @ {float(p['avgPrice']):g} | "
+                        f"uPnL {upnl:+.2f} | SL {p.get('stopLoss') or '—'} / TP {p.get('takeProfit') or '—'}"
+                    )
+                    rows.append([{"text": f"🛑 Закрыть {sym}", "callback_data": f"closepos:{sym}"}])
+        else:
+            lines.append("Ключи Bybit для этого режима не заданы — позиции недоступны.")
+
+        hist = [t for t in self.store["trades"] if t.get("mode") == self.mode_key][-10:]
+        if hist:
+            lines.append("\n<b>Последние закрытые</b>")
+            for t in reversed(hist):
+                when = datetime.fromtimestamp(t["ts"], timezone.utc).strftime("%d.%m %H:%M")
+                icon = "💰" if t["pnl"] > 0 else ("🩸" if t["pnl"] < 0 else "⚪")
+                lines.append(
+                    f"{icon} {when} {html.escape(t['symbol'])} {'L' if t['side'] == 'Buy' else 'S'} "
+                    f"{t['pnl']:+.2f} USDT · {KIND_LABEL.get(t['kind'], '')}{' 🤖' if t.get('auto') else ''}"
+                )
+        else:
+            lines.append("\nИстория закрытых сделок пока пуста.")
+        await self.tg.send_message("\n".join(lines), reply_markup={"inline_keyboard": rows} if rows else None)
+
+    async def cmd_backtest(self) -> None:
+        if self._bt_running:
+            await self.tg.send_message("⏳ Бэктест уже считается, подождите.")
+            return
+        sigs = self.store["signals"][-config.BACKTEST_MAX_SIGNALS:]
+        if not sigs:
+            await self.tg.send_message(
+                "🧪 Бэктест: записанных сигналов пока нет. Каждый отправленный сигнал сохраняется — "
+                "когда накопятся, нажмите кнопку снова."
+            )
+            return
+        await self.tg.send_message(f"⏳ Бэктест по {len(sigs)} последним сигналам... Это займёт до минуты.")
+        self._bt_running = True
+        try:
+            now_ms = int(time.time() * 1000)
+            horizon = config.BACKTEST_HORIZON_MIN
+            results = []
+            for s in sigs:
+                start = (int(s["ts"] // 60) + 1) * 60_000      # со следующей минуты после сигнала
+                end = start + horizon * 60_000
+                candles = []
+                if start < now_ms:
+                    try:
+                        candles = await self.api.get_klines(
+                            s["symbol"], "1", horizon + 1, start=start, end=min(end, now_ms)
+                        )
+                    except BybitError as e:
+                        log.warning("бэктест %s: %s", s["symbol"], e)
+                        continue
+                    await asyncio.sleep(0.12)
+                res = backtest.simulate(
+                    s["side"], s["price"], [c for c in candles if c["t"] >= start],
+                    config.TP_PCT, config.SL_PCT, horizon, complete=end <= now_ms,
+                )
+                results.append({**s, **res})
+        finally:
+            self._bt_running = False
+        notional = config.MARGIN_USDT * config.LEVERAGE
+        await self.tg.send_message(backtest.format_report(
+            results, config.TP_PCT, config.SL_PCT, horizon, config.BACKTEST_FEE_PCT, notional
+        ))
+
+    async def cmd_auto_on(self) -> None:
+        if self.auto:
+            await self.tg.send_message("🤖 Авто-торговля уже включена.")
+            return
+        if not self.api.has_keys:
+            await self.tg.send_message(
+                f"❌ Нет API-ключей Bybit для режима {'LIVE' if self.live else 'DEMO'} — авто-торговля недоступна."
+            )
+            return
+        if self.live:
+            await self.tg.send_message(
+                f"⚠️ <b>MAINNET:</b> бот будет сам открывать сделки на РЕАЛЬНЫЕ деньги "
+                f"(${config.MARGIN_USDT * config.LEVERAGE:,.0f} на сделку). Включить авто-торговлю?",
+                reply_markup=confirm_markup("auto_on"),
+            )
+            return
+        await self._set_auto(True)
+
+    async def _set_auto(self, value: bool) -> None:
+        if value and not self.api.has_keys:
+            await self.tg.send_message("❌ Нет API-ключей для текущего режима.")
+            return
+        self.store["auto"][self.mode_key] = value
+        self._save_store()
+        if not value:
+            await self.tg.send_message("⏸ Авто-торговля <b>выключена</b>. Сигналы приходят с кнопкой «ВОЙТИ».")
+            return
+        kill = f"\n🛑 Kill-Switch сейчас активен — входы заблокированы до «Сброс»/нового дня." if self.kill_active() else ""
+        await self.tg.send_message(
+            f"🤖 Авто-торговля <b>включена</b> ({'MAINNET ⚠️' if self.live else 'DEMO'})\n"
+            f"Каждый сигнал, прошедший фильтры"
+            f"{' (кроме вердикта AI REJECT)' if config.AUTO_SKIP_AI_REJECT else ''}, открывается сразу.\n"
+            f"Номинал ${config.MARGIN_USDT * config.LEVERAGE:,.0f} ({config.LEVERAGE}x), макс. позиций {config.MAX_POSITIONS}, "
+            f"TP +{config.TP_PCT}% / SL -{config.SL_PCT}%, безубыток при +{config.BE_TRIGGER_PCT}%.\n"
+            f"Kill-Switch: -{config.KILL_DAILY_LOSS_USDT:g} USDT за день или {config.KILL_CONSEC_STOPS} стопа подряд."
+            f"{kill}"
+        )
+
+    async def cmd_auto_off(self) -> None:
+        if not self.auto:
+            await self.tg.send_message("Авто-торговля и так выключена.")
+            return
+        await self._set_auto(False)
+
+    async def _auto_enter(self, sid: str, ai_res: Optional[Dict[str, Any]], sent: Optional[dict]) -> None:
+        sig = self.signals[sid]
+        if ai_res and ai_res["action"] == "REJECT" and config.AUTO_SKIP_AI_REJECT:
+            await self.tg.send_message(f"🤖 Авто-вход {html.escape(sig['symbol'])} пропущен: AI вынес REJECT.")
+            return
+        chat_id = (sent or {}).get("chat", {}).get("id", self.tg.chat)
+        message_id = (sent or {}).get("message_id")
+        try:
+            await self.enter_trade(sid, sig, chat_id, message_id, auto=True)
+        except BybitError as e:
+            await self.tg.send_message(f"❌ Авто-вход <b>{html.escape(sig['symbol'])}</b>: {html.escape(str(e))}")
+
+    async def cmd_live_on(self) -> None:
+        if self.live:
+            await self.tg.send_message("🔴 LIVE (MAINNET) уже включён.")
+            return
+        if not (config.LIVE_API_KEY and config.LIVE_API_SECRET):
+            await self.tg.send_message(
+                "❌ Нет ключей Mainnet. Задайте переменные <code>BYBIT_LIVE_API_KEY</code> и "
+                "<code>BYBIT_LIVE_API_SECRET</code> (ключи Demo на Mainnet не подходят)."
+            )
+            return
+        await self.tg.send_message(
+            f"⚠️ <b>Включить LIVE trading?</b>\nСделки пойдут на РЕАЛЬНЫЙ счёт Bybit: "
+            f"${config.MARGIN_USDT * config.LEVERAGE:,.0f} номинал, {config.LEVERAGE}x. "
+            f"Авто-торговля при переключении будет выключена.",
+            reply_markup=confirm_markup("live_on"),
+        )
+
+    async def cmd_live_off(self) -> None:
+        if not self.live:
+            await self.tg.send_message("Уже работаем в DEMO.")
+            return
+        await self._switch_mode(False)
+
+    async def _switch_mode(self, live: bool) -> None:
+        async with self.entry_lock:
+            if self.live == live:
+                return
+            if self.positions or (self.api.has_keys and await self.api.get_positions()):
+                await self.tg.send_message("❌ Есть открытые позиции — сначала закройте их, затем переключайте режим.")
+                return
+            prev = self.live
+            self.api.set_mode(live)
+            if not self.api.has_keys:
+                self.api.set_mode(prev)
+                await self.tg.send_message("❌ Нет API-ключей для выбранного режима.")
+                return
+            try:
+                await self.api.get_positions()  # проверка, что ключи рабочие
+            except BybitError as e:
+                self.api.set_mode(prev)
+                await self.tg.send_message(f"❌ Ключи не прошли проверку, режим не изменён: {html.escape(str(e))}")
+                return
+
+            self.live = live
+            if live:
+                self.store["auto"]["live"] = False  # в LIVE авто-торговлю всегда включают осознанно
+            self._save_store()
+            self.state = self._load_state()
+            self.positions.clear()
+            self.close_info.clear()
+            self.signals.clear()
+            self._ws_restart.set()                  # приватный WS переподключится с новыми ключами
+        if live:
+            await self.tg.send_message(
+                "🔴 <b>LIVE (MAINNET) включён.</b> Авто-торговля выключена; позиции — кнопкой «ВОЙТИ». "
+                "Режим не сохраняется: после рестарта бот вернётся в режим из USE_DEMO."
+            )
+        else:
+            await self.tg.send_message(
+                f"🟢 Режим <b>DEMO</b>. Авто-торговля: {'ВКЛ' if self.auto else 'выкл'}."
+            )
+
+    async def cmd_exited(self) -> None:
+        """«Я вышел»: вы закрыли позицию вручную на бирже — синхронизируем состояние бота."""
+        if not self.api.has_keys:
+            await self.tg.send_message("❌ Нет API-ключей — синхронизировать нечего.")
+            return
+        open_pos = await self.api.get_positions()
+        open_syms = {p["symbol"] for p in open_pos}
+        gone = [s for s in list(self.positions) if s not in open_syms]
+        for s in gone:
+            await self.on_position_closed(s)   # запишет PnL и обновит Kill-Switch
+        for p in open_pos:
+            self._register_position(p["symbol"], p["side"], float(p["avgPrice"]), float(p["size"]))
+        if open_pos:
+            rows = [[{"text": f"🛑 Закрыть {p['symbol']}", "callback_data": f"closepos:{p['symbol']}"}] for p in open_pos]
+            names = ", ".join(html.escape(p["symbol"]) for p in open_pos)
+            await self.tg.send_message(
+                f"🔄 Синхронизировано. На бирже всё ещё открыто: <b>{names}</b>.",
+                reply_markup={"inline_keyboard": rows},
+            )
+        else:
+            await self.tg.send_message(
+                f"🔄 Синхронизировано: открытых позиций нет"
+                f"{', снято с учёта: ' + ', '.join(html.escape(s) for s in gone) if gone else ''}."
+            )
+
+    async def cmd_reset(self) -> None:
+        await self.tg.send_message(
+            "♻️ <b>Сброс</b>: обнулить дневной PnL и счётчик стопов, снять Kill-Switch, очистить кулдауны и "
+            "старые сигналы. История сделок, режим и авто-торговля не затрагиваются. Продолжить?",
+            reply_markup=confirm_markup("reset"),
+        )
+
+    async def _do_reset(self) -> None:
+        self.state.update({"date": self._today(), "pnl": 0.0, "consec": 0, "killed": False, "reason": ""})
+        self._save_state()
+        self.cooldowns.clear()
+        self.signals.clear()
+        await self.tg.send_message("♻️ Сброс выполнен: PnL за день 0, стопов 0, Kill-Switch снят, кулдауны очищены.")
+
+    async def cmd_unlock(self) -> None:
+        self.state.update({"killed": False, "reason": "", "consec": 0})
+        self._save_state()
+        await self.tg.send_message("🔓 Kill-Switch снят вручную (дневной PnL сохранён).")
+
+    # ───────────── журнал сигналов (для бэктеста) ─────────────
+    def _log_signal(self, sid: str, sig: Dict[str, Any], ai_res: Optional[Dict[str, Any]]) -> None:
+        self.store["signals"].append({
+            "id": sid, "ts": sig["ts"], "symbol": sig["symbol"], "side": sig["side"], "price": sig["price"],
+            "ai": ai_res["action"] if ai_res else None, "score": ai_res["score"] if ai_res else None,
+            "entered": False, "mode": self.mode_key,
+        })
+        del self.store["signals"][:-500]
+        self._save_store()
+
+    def _mark_signal_entered(self, sid: str) -> None:
+        for s in reversed(self.store["signals"]):
+            if s["id"] == sid:
+                s["entered"] = True
+                self._save_store()
+                return
+
     # ───────────── вход / выход ─────────────
-    async def enter_trade(self, sid: str, sig: Dict[str, Any], chat_id: Any, message_id: Optional[int]) -> None:
+    async def enter_trade(
+        self, sid: str, sig: Dict[str, Any], chat_id: Any, message_id: Optional[int], auto: bool = False
+    ) -> None:
         sym, side = sig["symbol"], sig["side"]
         send = self.tg.send_message
 
+        if sig.get("mode") != self.mode_key:
+            await send("⚠️ Сигнал создан в другом режиме (DEMO/LIVE) — вход отменён.")
+            return
         if self.kill_active():
             await send(f"🛑 Kill-Switch активен ({html.escape(self.state['reason'])}). Вход запрещён. /unlock — снять.")
             return
@@ -676,12 +1110,13 @@ class Bot:
                 )
                 return
             sig["entered"] = True
+            self._mark_signal_entered(sid)
 
         entry = res["avg_price"] or ref
-        self._register_position(sym, side, entry, res["filled_qty"], sig_id=sid)
+        self._register_position(sym, side, entry, res["filled_qty"], sig_id=sid, auto=auto)
         side_txt = "LONG" if side == "Buy" else "SHORT"
         await send(
-            f"✅ <b>{side_txt} {html.escape(sym)}</b> открыт\n"
+            f"{'🤖 АВТО: ' if auto else ''}✅ <b>{side_txt} {html.escape(sym)}</b> открыт\n"
             f"Qty {res['filled_qty']:g} @ {entry:g} | {config.LEVERAGE}x isolated\n"
             f"SL {self.api.fmt_price(sym, res['sl'])} | TP {self.api.fmt_price(sym, res['tp'])}\n"
             f"Статус ордера: {res['status']}"
@@ -697,7 +1132,9 @@ class Bot:
         await self.api.close_position_market(sym)
         await self.tg.send_message(f"🛑 {html.escape(sym)}: отправлен рыночный reduceOnly-ордер на закрытие.")
 
-    def _register_position(self, sym: str, side: str, entry: float, qty: float, sig_id: str = "") -> None:
+    def _register_position(
+        self, sym: str, side: str, entry: float, qty: float, sig_id: str = "", auto: bool = False
+    ) -> None:
         cur = self.positions.get(sym)
         if cur:
             if not cur["be_done"]:
@@ -705,7 +1142,7 @@ class Bot:
             return
         self.positions[sym] = {
             "side": side, "entry": entry, "qty": qty, "opened": time.time(),
-            "be_done": False, "be_busy": False, "sig": sig_id,
+            "be_done": False, "be_busy": False, "sig": sig_id, "auto": auto,
         }
 
     # ───────────── авто-безубыток ─────────────
@@ -745,16 +1182,21 @@ class Bot:
     async def private_ws_loop(self) -> None:
         backoff = 1
         while self.running:
+            self._ws_restart.clear()
+            if not self.api.has_keys:  # нет ключей текущего режима — ждём переключения
+                try:
+                    await asyncio.wait_for(self._ws_restart.wait(), 5)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            key, secret, url = self.api.key, self.api.secret, self.api.ws_private_url
             try:
-                async with websockets.connect(
-                    config.WS_PRIVATE_URL, ping_interval=None, open_timeout=15
-                ) as ws:
+                async with websockets.connect(url, ping_interval=None, open_timeout=15) as ws:
                     expires = self.api.now_ms() + 10_000
-                    sign = hmac.new(
-                        config.BYBIT_API_SECRET.encode(), f"GET/realtime{expires}".encode(), hashlib.sha256
-                    ).hexdigest()
-                    await ws.send(json.dumps({"op": "auth", "args": [config.BYBIT_API_KEY, expires, sign]}))
+                    sign = hmac.new(secret.encode(), f"GET/realtime{expires}".encode(), hashlib.sha256).hexdigest()
+                    await ws.send(json.dumps({"op": "auth", "args": [key, expires, sign]}))
                     pinger = asyncio.create_task(self._pinger(ws))
+                    watcher = asyncio.create_task(self._close_on_restart(ws))
                     backoff = 1
                     try:
                         async for raw in ws:
@@ -764,12 +1206,18 @@ class Bot:
                                 log.exception("on_private")
                     finally:
                         pinger.cancel()
+                        watcher.cancel()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 log.warning("Private WS: %s (реконнект через %dс)", e, backoff)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 30)
+
+    async def _close_on_restart(self, ws) -> None:
+        """Закрывает приватный WS при смене режима, чтобы он переподключился с другими ключами."""
+        await self._ws_restart.wait()
+        await ws.close()
 
     async def on_private(self, ws, msg: Dict[str, Any]) -> None:
         op = msg.get("op")
@@ -817,8 +1265,11 @@ class Bot:
             return
         info = self.close_info.pop(sym, {})
         stop_type = info.get("stop_type", "")
+        if stop_type.upper() == "UNKNOWN":  # так Bybit помечает обычные ордера
+            stop_type = ""
         pnl = 0.0
         pnl_known = False
+        exit_px = 0.0
         for _ in range(3):  # запись closed-pnl появляется с небольшой задержкой
             await asyncio.sleep(1.2)
             try:
@@ -828,22 +1279,35 @@ class Bot:
                 continue
             if rows and int(rows[0].get("updatedTime") or 0) >= int(pos["opened"] * 1000) - 5000:
                 pnl = float(rows[0].get("closedPnl") or 0)
+                exit_px = float(rows[0].get("avgExitPrice") or 0)
                 pnl_known = True
                 break
 
+        # причина закрытия: по типу ордера, а если Bybit его не указал — по цене выхода
+        sign = 1 if pos["side"] == "Buy" else -1
+        move = (exit_px - pos["entry"]) / pos["entry"] * 100 * sign if exit_px > 0 and pos["entry"] > 0 else None
         if "TakeProfit" in stop_type:
-            reason = "Take-Profit"
+            kind = "TP"
         elif "StopLoss" in stop_type:
-            reason = "Stop-Loss" + (" (безубыток)" if pos["be_done"] else "")
+            kind = "SL"
         elif info.get("link", "").startswith("close_"):
-            reason = "ручное закрытие"
+            kind = "MANUAL"
+        elif move is not None and move >= config.TP_PCT * 0.85:
+            kind = "TP"
+        elif move is not None and move <= -config.SL_PCT * 0.85:
+            kind = "SL"
+        elif move is not None and pos["be_done"] and abs(move - config.BE_LOCK_PCT) <= 0.12:
+            kind = "SL"
         else:
-            reason = stop_type or "закрыта"
+            kind = "OTHER"
+        reason = {"TP": "Take-Profit", "MANUAL": "ручное закрытие", "OTHER": "закрыта"}.get(kind) or (
+            "Stop-Loss" + (" (безубыток)" if pos["be_done"] else "")
+        )
 
         self._roll_day()
         st = self.state
         st["pnl"] = round(st["pnl"] + pnl, 4)
-        if "StopLoss" in stop_type and pnl < 0:
+        if kind == "SL" and pnl < 0:
             st["consec"] += 1
         elif pnl > 0:
             st["consec"] = 0
@@ -855,13 +1319,24 @@ class Bot:
             elif st["consec"] >= config.KILL_CONSEC_STOPS:
                 st.update({"killed": True, "reason": f"{st['consec']} стопа подряд"})
             if st["killed"]:
-                kill_msg = f"\n\n🛑 <b>KILL-SWITCH</b>: {html.escape(st['reason'])}. Торговля заблокирована до нового дня (UTC) или /unlock."
+                kill_msg = (
+                    f"\n\n🛑 <b>KILL-SWITCH</b>: {html.escape(st['reason'])}. "
+                    f"Торговля заблокирована до нового дня (UTC) или кнопки «Сброс» (/unlock)."
+                )
         self._save_state()
+
+        self.store["trades"].append({
+            "ts": time.time(), "symbol": sym, "side": pos["side"], "entry": pos["entry"], "exit": exit_px,
+            "pnl": pnl, "pnl_known": pnl_known, "kind": kind, "auto": bool(pos.get("auto")),
+            "mode": self.mode_key, "dur": int(time.time() - pos["opened"]),
+        })
+        del self.store["trades"][:-1000]
+        self._save_store()
 
         icon = "💰" if pnl > 0 else ("🩸" if pnl < 0 else "⚪")
         pnl_txt = f"{pnl:+.2f} USDT" if pnl_known else "н/д"
         await self.tg.send_message(
-            f"{icon} <b>{html.escape(sym)}</b> закрыта: {reason}\n"
+            f"{icon} <b>{html.escape(sym)}</b> закрыта: {reason}{' 🤖' if pos.get('auto') else ''}\n"
             f"PnL сделки: {pnl_txt} | за день: {st['pnl']:+.2f} USDT | стопов подряд: {st['consec']}"
             f"{kill_msg}"
         )

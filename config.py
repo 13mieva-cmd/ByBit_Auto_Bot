@@ -38,15 +38,24 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 # ───────────────────────── Режим / эндпоинты ─────────────────────────
-# True  -> Bybit Demo Trading, False -> Mainnet (реальные деньги!)
+# Стартовый режим. True -> Bybit Demo Trading, False -> Mainnet (реальные деньги!).
+# Дальше режим переключается кнопками «Включить / Выключить live trading» в Telegram.
 USE_DEMO = _bool("USE_DEMO", True)
 
-if USE_DEMO:
-    REST_URL = "https://api-demo.bybit.com"
-    WS_PRIVATE_URL = "wss://stream-demo.bybit.com/v5/private"
-else:
-    REST_URL = "https://api.bybit.com"
-    WS_PRIVATE_URL = "wss://stream.bybit.com/v5/private"
+DEMO_REST_URL = "https://api-demo.bybit.com"
+DEMO_WS_PRIVATE_URL = "wss://stream-demo.bybit.com/v5/private"
+LIVE_REST_URL = "https://api.bybit.com"
+LIVE_WS_PRIVATE_URL = "wss://stream.bybit.com/v5/private"
+
+# У Demo и Mainnet РАЗНЫЕ API-ключи. Совместимость: BYBIT_API_KEY относится к стартовому режиму,
+# ключи второго режима задаются BYBIT_DEMO_API_KEY/SECRET или BYBIT_LIVE_API_KEY/SECRET.
+DEMO_API_KEY = os.getenv("BYBIT_DEMO_API_KEY", "").strip() or (BYBIT_API_KEY if USE_DEMO else "")
+DEMO_API_SECRET = os.getenv("BYBIT_DEMO_API_SECRET", "").strip() or (BYBIT_API_SECRET if USE_DEMO else "")
+LIVE_API_KEY = os.getenv("BYBIT_LIVE_API_KEY", "").strip() or (BYBIT_API_KEY if not USE_DEMO else "")
+LIVE_API_SECRET = os.getenv("BYBIT_LIVE_API_SECRET", "").strip() or (BYBIT_API_SECRET if not USE_DEMO else "")
+
+REST_URL = DEMO_REST_URL if USE_DEMO else LIVE_REST_URL
+WS_PRIVATE_URL = DEMO_WS_PRIVATE_URL if USE_DEMO else LIVE_WS_PRIVATE_URL
 
 # Публичный поток котировок у Demo и Mainnet общий (у Demo отдельного публичного WS нет)
 WS_PUBLIC_URL = "wss://stream.bybit.com/v5/public/linear"
@@ -98,6 +107,7 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-4-hydrogen")
 GEMINI_MODELS = [m for m in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL) if m]
 AI_TIMEOUT_SEC = 30
+AI_MAX_OUTPUT_TOKENS = 2048             # с запасом: у моделей 3.x/4 «мысли» тоже тратят лимит токенов
 AI_BACKOFF_SEC = 90                    # пауза AI после 429 / сбоя всех моделей
 
 # ───────────────────────── Торговля / риск ─────────────────────────
@@ -118,3 +128,12 @@ KILL_CONSEC_STOPS = max(1, _int("KILL_CONSEC_STOPS", 3))
 
 STATE_FILE = os.getenv("STATE_FILE", "state.json")   # на Railway -> /data/state.json (Volume)
 LOG_FILE = os.getenv("LOG_FILE", "bot.log")
+DATA_FILE = os.getenv("DATA_FILE") or os.path.join(os.path.dirname(STATE_FILE), "data.json")  # история сделок/сигналов, настройки
+
+# ───────────────────────── Авто-торговля ─────────────────────────
+AUTO_SKIP_AI_REJECT = True             # в авто-режиме не входить, если AI вынес вердикт REJECT
+
+# ───────────────────────── Бэктест (кнопка «Бэктест») ─────────────────────────
+BACKTEST_MAX_SIGNALS = 60              # сколько последних записанных сигналов прогонять
+BACKTEST_HORIZON_MIN = 60              # сколько минут ждём TP/SL, потом считаем по рынку
+BACKTEST_FEE_PCT = 0.11                # комиссии round-trip (2 x taker 0.055%), % от номинала
