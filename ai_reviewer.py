@@ -139,14 +139,22 @@ class AIReviewer:
             types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
             "Сводка метрик сигнала:\n" + summary,
         ]
+        deadline = time.time() + config.AI_TOTAL_BUDGET_SEC  # запоздавший сигнал бесполезен — карточку не задерживаем
         for model in config.GEMINI_MODELS:
-            for use_thinking in (True, False):
+            use_thinking = True
+            overload_retries = 1
+            while True:
+                left = deadline - time.time()
+                if left < 3:
+                    log.warning("AI: бюджет времени %dс исчерпан, карточка без AI", config.AI_TOTAL_BUDGET_SEC)
+                    self._blocked_until = time.time() + config.AI_BACKOFF_SEC
+                    return None
                 try:
                     resp = await asyncio.wait_for(
                         self.client.aio.models.generate_content(
                             model=model, contents=contents, config=self._gen_config(use_thinking),
                         ),
-                        timeout=config.AI_TIMEOUT_SEC,
+                        timeout=min(config.AI_TIMEOUT_SEC, left),
                     )
                     data = self._parse(getattr(resp, "text", None))
                     if data:
@@ -159,11 +167,18 @@ class AIReviewer:
                     break
                 except Exception as e:
                     msg = str(e)
+                    up = msg.upper()
                     if use_thinking and "thinking" in msg.lower():
                         log.info("AI (%s): thinking_level не принят, повтор без него", model)
+                        use_thinking = False
                         continue
-                    if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper():
-                        log.warning("AI (%s): лимит бесплатного тарифа (429)", model)
+                    if ("503" in msg or "UNAVAILABLE" in up or "OVERLOADED" in up) and overload_retries > 0:
+                        overload_retries -= 1
+                        log.warning("AI (%s): перегрузка 503, повтор через 1.5с", model)
+                        await asyncio.sleep(1.5)
+                        continue
+                    if "429" in msg or "RESOURCE_EXHAUSTED" in up:
+                        log.warning("AI (%s): лимит тарифа (429)", model)
                     else:
                         log.warning("AI (%s): %s", model, msg[:200])
                     break

@@ -17,7 +17,7 @@ import config
 log = logging.getLogger("bybit")
 
 # retCode, которые не считаем ошибкой при настройке плеча/маржи
-_IGNORED_SETUP_CODES = {110043, 110026, 34036, 100028, 110027}
+_IGNORED_SETUP_CODES = {110043, 110026, 34036, 100028, 110027, 10032}
 
 
 class BybitError(Exception):
@@ -274,8 +274,8 @@ class BybitClient:
             except BybitError as e:
                 if e.code not in _IGNORED_SETUP_CODES:
                     log.warning("switch-isolated %s: %s", symbol, e)
-                if e.code == 100028:
-                    # Unified account: режим маржи задаётся на уровне аккаунта
+                if e.code in (100028, 10032):
+                    # Unified account / Demo (switch-isolated недоступен): режим маржи задаётся на уровне аккаунта
                     try:
                         await self._request(
                             "POST",
