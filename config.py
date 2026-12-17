@@ -103,9 +103,9 @@ BLOCK_ON_LEVEL_ROOM = False            # True -> отсекать, если до
 AI_BLOCK_ON_REJECT = False             # True -> не слать карточки с вердиктом REJECT
 
 # ───────────────────────── Vision AI (Уровень 3) ─────────────────────────
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-4-hydrogen")
-GEMINI_FALLBACK_MODEL_2 = os.getenv("GEMINI_FALLBACK_MODEL_2", "gemini-3.6-flash")  # стабильная, на случай 503 у двух первых
+GEMINI_FALLBACK_MODEL_2 = os.getenv("GEMINI_FALLBACK_MODEL_2", "gemini-3.8-flash")  # стабильная, на случай 503 у двух первых
 GEMINI_MODELS = [m for m in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_FALLBACK_MODEL_2) if m]
 AI_TIMEOUT_SEC = 30                    # на один запрос к модели (карточку это не задерживает)
 AI_TOTAL_BUDGET_SEC = 75               # на весь отзыв (все модели и ретраи); карточка уходит сразу, AI дописывается в подпись
