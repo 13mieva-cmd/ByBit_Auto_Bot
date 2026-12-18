@@ -109,9 +109,9 @@ def analyze(sig, candles, book, tick=None):
     ch15 = (price / closes[-16] - 1) * 100
 
     if long_:
-        trend_ok = price > e50 > e200 and e50 > e50_prev and ch15 <= config.MAX_15M_MOVE
+        trend_ok = price > e50 and e50 > e50_prev and ch15 <= config.MAX_15M_MOVE
     else:
-        trend_ok = price < e50 < e200 and e50 < e50_prev and ch15 >= -config.MAX_15M_MOVE
+        trend_ok = price < e50 and e50 < e50_prev and ch15 >= -config.MAX_15M_MOVE
     if not trend_ok:
         return None, f"тренд не подтверждён (EMA50 {fp(e50)}, EMA200 {fp(e200)}, 15м {ch15:+.1f}%)"
 
