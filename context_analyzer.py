@@ -1,5 +1,6 @@
 """Уровень 2: тренд EMA, Anti-Wick, стакан, динамический SL/TP и скоринг 0-100."""
 import config
+from orderbook_tracker import exec_check
 
 
 def fp(p: float) -> str:
@@ -38,13 +39,47 @@ def atr_pct(candles, n=None):
     return sum(trs) / n / cs[-1]["c"] * 100
 
 
-def calc_levels(side, start, peak, atr):
-    """Лимитка на откате 40%, SL = max(ATR*3, структура+0.25%) в коридоре 1.10-1.80%, TP = SL*2.2."""
+def adx(candles, n=None):
+    """ADX(14) по Уайлдеру на закрытых 1-минутных свечах (формирующуюся не берём). None — мало данных."""
+    n = n or config.ADX_PERIOD
+    cs = candles[:-1]
+    if len(cs) < 2 * n + 2:
+        return None
+    tr, pdm, mdm = [], [], []
+    for i in range(1, len(cs)):
+        h, l, pc = cs[i]["h"], cs[i]["l"], cs[i - 1]["c"]
+        up, dn = h - cs[i - 1]["h"], cs[i - 1]["l"] - l
+        pdm.append(up if up > dn and up > 0 else 0.0)
+        mdm.append(dn if dn > up and dn > 0 else 0.0)
+        tr.append(max(h - l, abs(h - pc), abs(l - pc)))
+
+    def dx(t, p, m):
+        if t <= 0:
+            return 0.0
+        pi, mi = 100 * p / t, 100 * m / t
+        return 100 * abs(pi - mi) / (pi + mi) if pi + mi else 0.0
+
+    t, p, m = sum(tr[:n]), sum(pdm[:n]), sum(mdm[:n])
+    dxs = [dx(t, p, m)]
+    for i in range(n, len(tr)):
+        t, p, m = t - t / n + tr[i], p - p / n + pdm[i], m - m / n + mdm[i]
+        dxs.append(dx(t, p, m))
+    if len(dxs) < n:
+        return None
+    a = sum(dxs[:n]) / n
+    for d in dxs[n:]:
+        a = (a * (n - 1) + d) / n
+    return a
+
+
+def calc_levels(side, start, peak, atr, tp_ratio=None):
+    """Лимитка на откате 40%, SL = max(ATR*3, структура+0.25%) в коридоре 1.10-1.80%, TP = SL * tp_ratio
+    (2.2 в тренде, 1.4 во флэте; по умолчанию config.TP_RATIO)."""
     limit = peak - (peak - start) * config.PULLBACK_RETRACE_PCT
     vol_sl = atr * config.ATR_MULT
     struct_sl = abs(limit - start) / limit * 100 + config.STRUCT_BUFFER_PCT
     sl = min(max(max(vol_sl, struct_sl), config.MIN_SL_PCT), config.MAX_SL_PCT)
-    tp = sl * config.TP_RATIO
+    tp = sl * (tp_ratio or config.TP_RATIO)
     if side == "LONG":
         sl_price, tp_price = limit * (1 - sl / 100), limit * (1 + tp / 100)
     else:
@@ -97,6 +132,10 @@ def analyze(sig, candles, book, tick=None):
     if wall >= config.WALL_X:
         return None, f"встречная плита в стакане x{wall:.1f}"
 
+    ok, why, spread_pct, liq5 = exec_check(book, config.MARGIN_USDT * config.LEVERAGE)
+    if not ok:
+        return None, f"исполнение: {why}"
+
     closed = candles[:-1]
     if long_:
         lvl = max(c["h"] for c in closed)
@@ -116,10 +155,26 @@ def analyze(sig, candles, book, tick=None):
     wick_pts = 7.5 * (1 - retr / config.MAX_RETRACE_FROM_PEAK)
     book_pts = 7.5 * (1 - max(0.0, min(1.0, (wall - 3) / 5)))
     parts["clean"] = int(round(min(15.0, wick_pts + book_pts)))
-    score = sum(parts.values())
+    # лента (TPS) и разъедание плотности (бонус); итог ограничен 100
+    erosion = sig.get("erosion")
+    tps_x = sig.get("tps_x", 0.0)
+    span = config.TPS_X_FULL - config.TPS_X_MIN
+    parts["tps"] = int(round(config.TPS_MAX_PTS * max(0.0, min(1.0, (tps_x - config.TPS_X_MIN) / span))))
+    parts["erosion"] = config.EROSION_BONUS if erosion else 0
+    raw = sum(parts.values())
+    score = min(100, raw)
+
+    # фаза рынка: ADX > 25 (EMA 50/200 уже подтверждены выше) -> TREND, иначе RANGE
+    a14 = adx(candles)
+    trend_phase = a14 is not None and a14 > config.ADX_TREND
+    phase = "TREND" if trend_phase else "RANGE"
+    min_score = config.MIN_AUTO_SCORE if trend_phase else config.RANGE_MIN_AUTO_SCORE
+    tp_ratio = config.TP_RATIO if trend_phase else config.TP_RATIO_RANGE
+    be_x = config.BE_TRIGGER_X if trend_phase else config.BE_TRIGGER_RANGE
+    gate_ok = trend_phase or (bool(erosion) and tps_x >= config.TPS_X_STRONG)  # во флэте авто — только с разъеданием и лентой x5+
 
     atr = atr_pct(candles)
-    lv = calc_levels(side, sig["start"], sig["peak"], atr)
+    lv = calc_levels(side, sig["start"], sig["peak"], atr, tp_ratio)
 
     res = dict(sig)
     res.update({
@@ -128,6 +183,9 @@ def analyze(sig, candles, book, tick=None):
         "reserve_level": lvl, "atr_pct": atr, "price_now": price,
         "h4_high": max(c["h"] for c in closed), "h4_low": min(c["l"] for c in closed),
         "btc2": sig.get("btc2", 0.0),
+        "raw_score": raw, "phase": phase, "adx": a14 or 0.0, "min_score": min_score, "gate_ok": gate_ok,
+        "be_x": be_x, "tp_ratio": tp_ratio, "spread_pct": spread_pct, "liq5": liq5,
+        "erosion": erosion, "spoof": sig.get("spoof"), "tps": sig.get("tps", 0.0), "tps_x": tps_x,
     })
     res.update(lv)
     return res, ""

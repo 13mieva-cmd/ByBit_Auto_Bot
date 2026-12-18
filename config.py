@@ -59,9 +59,11 @@ def creds_for(mode):
 STATE_FILE = os.getenv("STATE_FILE") or ("/data/state.json" if os.path.isdir("/data") else "state.json")
 
 # ---------- Отбор монет ----------
-MIN_TURNOVER = _f("MIN_TURNOVER_USD", 40_000_000)
+# Фильтр суточного оборота: остаются самые ликвидные монеты (обычно ~25-45 штук — точное число бот пишет при запуске)
+MIN_24H_TURNOVER_USDT = _f("MIN_24H_TURNOVER_USDT", 60_000_000)
+MIN_TURNOVER = MIN_24H_TURNOVER_USDT   # алиас для старого имени
 TICKER_REFRESH_SEC = 300
-WS_SHARD_SIZE = _i("WS_SHARD_SIZE", 40)
+WS_SHARD_SIZE = _i("WS_SHARD_SIZE", 20)   # монет на одно WS-соединение (теперь ещё и стакан orderbook.50)
 FUNDING_QUIET_SEC = 120  # окно тишины ±2 минуты вокруг 00:00 / 08:00 / 16:00 UTC
 
 # ---------- Уровень 1: детектор ----------
@@ -104,6 +106,33 @@ LEVERAGE = _i("LEVERAGE", 5)
 MARGIN_USDT = _f("MARGIN_USDT", 10.0)
 MAX_OPEN_TRADES = _i("MAX_OPEN_TRADES", 3)
 SIGNAL_MAX_AGE_SEC = 120      # ручной вход по кнопке разрешён в течение 2 минут
+
+# ---------- Стакан orderbook.50 и «разъедание» плотностей ----------
+OB_DEPTH = 50                  # храним только топ-50 уровней
+OB_SCAN_SEC = 0.5              # анализ стакана не чаще 2 раз в секунду на монету (не на каждую дельту)
+WALL_ORDER_X = 10.0            # плотность: объём >= 10x среднего топ-20 уровней стороны
+WALL_RANGE_PCT = 0.30          # ... в пределах 0.30% от цены
+WALL_TRACK_SEC = 5             # история объёма плотности
+WALL_DROP_PCT = 60             # сокращение > 60% за окно — повод проверить ленту
+EROSION_TRADE_RATIO = 0.5      # реально исполнено >= 50% исчезнувшего объёма -> WALL_EROSION, иначе SPOOFING
+EROSION_EVENT_TTL = 20         # сколько секунд событие разъедания считается свежим для сигнала
+EROSION_BONUS = 20             # бонус к скорингу за WALL_EROSION
+MAX_SPREAD_PCT = 0.08          # макс. спред (ask-bid)/bid, %
+LIQ_MULT = 5.0                 # ликвидность первых 5 уровней >= 5x размера позиции
+
+# ---------- Ускорение ленты (TPS) ----------
+TPS_WINDOW = 3                 # сек: окно «сейчас»; база — 5 минут (BASE_WINDOW_SEC)
+TPS_AVG_FLOOR = 0.3            # пол для среднего TPS (защита от деления на ~0 на тихих монетах)
+TPS_X_MIN, TPS_X_FULL = 2.0, 7.0   # x2 -> 0 баллов, x7 и выше -> максимум
+TPS_X_STRONG = 5.0             # «мощное ускорение» (x5+) — условие авто-входа во флэте
+TPS_MAX_PTS = 15
+
+# ---------- Фаза рынка (ADX) ----------
+ADX_PERIOD = 14
+ADX_TREND = 25.0
+RANGE_MIN_AUTO_SCORE = _i("RANGE_MIN_AUTO_SCORE", 85)   # во флэте порог авто-входа выше
+TP_RATIO_RANGE = 1.4           # во флэте TP = 1.4 * SL (в тренде TP_RATIO = 2.2)
+BE_TRIGGER_RANGE = 0.7         # во флэте безубыток при профите 0.7 * SL (в тренде BE_TRIGGER_X = 1.0)
 
 # ---------- Сопровождение и риск ----------
 BE_TRIGGER_X = 1.0            # безубыток при профите = 1.0 * SL%

@@ -19,6 +19,7 @@ import config
 from bybit_api import BybitClient, BybitError
 from chart_builder import build_chart
 from context_analyzer import analyze, fp
+from orderbook_tracker import OrderBook, exec_check
 from telegram_api import MAIN_KEYBOARD, Telegram
 
 log = logging.getLogger("scanner")
@@ -81,15 +82,16 @@ class Card:
 
 
 class Flow:
-    """Потоки сделок по монете: 5-минутный буфер (по секундам) и 4-секундное окно."""
-    __slots__ = ("d300", "d4", "sum300", "buy4", "sell4", "last", "since")
+    """Потоки сделок по монете: 5-минутный буфер (по секундам), 4-секундное окно и счётчик принтов (TPS)."""
+    __slots__ = ("d300", "d4", "d3", "sum300", "cnt300", "buy4", "sell4", "last", "since")
 
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self.d300, self.d4 = deque(), deque()
+        self.d300, self.d4, self.d3 = deque(), deque(), deque()
         self.sum300 = self.buy4 = self.sell4 = 0.0
+        self.cnt300 = 0
         self.last = 0.0
         self.since = time.time()
 
@@ -97,9 +99,12 @@ class Flow:
         sec = int(t)
         if self.d300 and self.d300[-1][0] == sec:
             self.d300[-1][1] += notional
+            self.d300[-1][2] += 1
         else:
-            self.d300.append([sec, notional])
+            self.d300.append([sec, notional, 1])
         self.sum300 += notional
+        self.cnt300 += 1
+        self.d3.append(t)
         self.d4.append((t, price, notional, is_buy))
         if is_buy:
             self.buy4 += notional
@@ -111,7 +116,12 @@ class Flow:
         d = self.d300
         lim = int(now) - config.BASE_WINDOW_SEC
         while d and d[0][0] < lim:
-            self.sum300 -= d.popleft()[1]
+            e = d.popleft()
+            self.sum300 -= e[1]
+            self.cnt300 -= e[2]
+        d3 = self.d3
+        while d3 and d3[0] < now - config.TPS_WINDOW:
+            d3.popleft()
         d4 = self.d4
         while d4 and d4[0][0] < now - config.WINDOW_SEC:
             _, _, n, b = d4.popleft()
@@ -122,7 +132,14 @@ class Flow:
         if not d4:
             self.buy4 = self.sell4 = 0.0
         if not d:
-            self.sum300 = 0.0
+            self.sum300, self.cnt300 = 0.0, 0
+
+    def tps_stats(self):
+        """(принтов/сек за 3с, средний принтов/сек за 5 мин без последних 3с, ускорение x)."""
+        c3 = len(self.d3)
+        avg = max((self.cnt300 - c3) / (config.BASE_WINDOW_SEC - config.TPS_WINDOW), config.TPS_AVG_FLOOR)
+        t3 = c3 / config.TPS_WINDOW
+        return t3, avg, t3 / avg
 
 
 class Pending:
@@ -146,6 +163,7 @@ class Bot:
         self.btc_hist = deque()
         self.btc_local = 0.0
         self.symbol_state, self.inflight = {}, set()   # symbol_state[sym] = {phase: idle|signal|pending|open, until: ts}
+        self.books = {}   # orderbook.50 по монетам
         self.pending, self.cards, self.active = {}, {}, {}   # active[sym] = Card монеты в работе
         self.private_task = None
         self.private_ok = False
@@ -216,7 +234,7 @@ class Bot:
             restored = len(self.positions)
             await self.tg.send(
                 f"🚀 <b>Бот запущен</b> | режим <b>{self.mode_label()}</b>\n"
-                f"Монет в мониторинге: {len(self.symbols)} (оборот ≥ ${usd(config.MIN_TURNOVER)})\n"
+                f"Монет в мониторинге: {len(self.symbols)} (оборот 24ч ≥ ${usd(config.MIN_24H_TURNOVER_USDT)}, стакан orderbook.50)\n"
                 f"Авто-торговля: <b>{'ВКЛ' if self.state['auto'] else 'ВЫКЛ'}</b>"
                 + (f"\n♻️ Восстановлено позиций: {restored}" if restored else ""), MAIN_KEYBOARD)
             await asyncio.Event().wait()
@@ -248,6 +266,7 @@ class Bot:
         self.symbols = cand
         for s in cand:
             self.flows.setdefault(s, Flow())
+            self.books.setdefault(s, OrderBook(s))
         log.info("Отобрано монет: %d", len(cand))
 
     async def ticker_loop(self):
@@ -265,7 +284,7 @@ class Bot:
             await ws.send(json.dumps({"op": "ping"}))
 
     async def public_ws(self, idx, symbols):
-        topics = [f"publicTrade.{s}" for s in symbols]
+        topics = [f"publicTrade.{s}" for s in symbols] + [f"orderbook.{config.OB_DEPTH}.{s}" for s in symbols if s != "BTCUSDT"]
         url = config.ENDPOINTS[self.mode]["public_ws"]
         while True:
             pinger = None
@@ -276,6 +295,8 @@ class Bot:
                     for s in symbols:
                         if s in self.flows:
                             self.flows[s].reset()  # после разрыва буфер недостоверен
+                        if s in self.books:
+                            self.books[s].reset()  # стакан придёт новым snapshot
                     self.public_up += 1
                     pinger = asyncio.create_task(self._pinger(ws))
                     log.info("Public WS #%d подключён (%d тем)", idx, len(topics))
@@ -295,6 +316,13 @@ class Bot:
         try:
             msg = json.loads(raw)
             topic = msg.get("topic") or ""
+            if topic.startswith("orderbook."):   # самый частый поток — обрабатываем первым и максимально дёшево
+                bk = self.books.get(topic.rsplit(".", 1)[1])
+                if bk is not None:
+                    d, now_l = msg["data"], time.time()
+                    bk.apply(msg.get("type") == "snapshot" or d.get("u") == 1, d.get("b", ()), d.get("a", ()), now_l)
+                    bk.scan(now_l)
+                return
             if not topic.startswith("publicTrade."):
                 return
             sym, data = topic[12:], msg["data"]
@@ -314,10 +342,14 @@ class Bot:
             if fl is None:
                 return
             now = 0.0
+            bk, now_l = self.books.get(sym), time.time()
             for tr in data:
                 t = tr["T"] / 1000
                 p = float(tr["p"])
-                fl.add(t, p, p * float(tr["v"]), tr["S"] == "Buy")
+                v = float(tr["v"])
+                fl.add(t, p, p * v, tr["S"] == "Buy")
+                if bk is not None:
+                    bk.on_trade(now_l, p, v, tr["S"] == "Buy")
                 now = t
             fl.trim(now)
             self.check_signal(sym, fl)
@@ -403,9 +435,11 @@ class Bot:
 
         self.st(sym)["until"] = nowl + config.COOLDOWN_SEC
         self.inflight.add(sym)
+        tps, tps_avg, tps_x = fl.tps_stats()
         sig = {"symbol": sym, "side": side, "start": start, "peak": peak, "price": fl.last, "ratio": ratio,
-               "vol4": vol4, "delta": delta, "move": move, "alpha": alpha, "ch24": pct24, "funding": funding, "btc2": ch2}
-        log.info("L1 кандидат %s %s x%.1f Δ%.0f%% +%.2f%% α%.2f", sym, side, ratio, delta * 100, move, alpha)
+               "vol4": vol4, "delta": delta, "move": move, "alpha": alpha, "ch24": pct24, "funding": funding, "btc2": ch2,
+               "tps": tps, "tps_avg": tps_avg, "tps_x": tps_x}
+        log.info("L1 кандидат %s %s x%.1f Δ%.0f%% +%.2f%% α%.2f TPS x%.1f", sym, side, ratio, delta * 100, move, alpha, tps_x)
         self.spawn(self.process_signal(sig))
 
     # ---------- состояние монеты (symbol_state) ----------
@@ -439,8 +473,17 @@ class Bot:
     async def process_signal(self, sig):
         sym, card = sig["symbol"], None
         try:
-            candles, book = await asyncio.gather(
-                self.api.klines(sym, "1", config.KLINES_LIMIT), self.api.orderbook(sym, 25))
+            bk = self.books.get(sym)
+            if bk is not None and bk.fresh(time.time()):   # живой стакан из WS — REST-запрос не нужен
+                candles = await self.api.klines(sym, "1", config.KLINES_LIMIT)
+                book = bk.lists(25)
+            else:
+                candles, book = await asyncio.gather(
+                    self.api.klines(sym, "1", config.KLINES_LIMIT), self.api.orderbook(sym, 25))
+            if bk is not None:  # разъедание: ask-плотность съедают покупатели (LONG), bid-плотность — продавцы (SHORT)
+                wall_side, now_t = ("a" if sig["side"] == "LONG" else "b"), time.time()
+                sig["erosion"] = bk.recent_event("WALL_EROSION", wall_side, now_t)
+                sig["spoof"] = bk.recent_event("SPOOFING", wall_side, now_t)
             sig["cur_price"] = self.flows[sym].last
             res, why = analyze(sig, candles, book, self.tickers.get(sym))
             if not res:
@@ -456,7 +499,7 @@ class Bot:
             self.set_phase(sym, "signal")      # с этого момента монета заблокирована для новых сигналов
             self.purge_cards()
             a = self.acct()
-            auto = self.state["auto"] and res["score"] >= config.MIN_AUTO_SCORE and not a["kill"]
+            auto = self.state["auto"] and res["score"] >= res["min_score"] and res["gate_ok"] and not a["kill"]
             if auto:  # ордер и график готовятся параллельно — не теряем секунды на отрисовке
                 png, ent = await asyncio.gather(self.safe_chart(candles, res), self.place_entry(res, True, card),
                                                 return_exceptions=True)
@@ -471,7 +514,7 @@ class Bot:
                 png = await self.safe_chart(candles, res)
                 ok, msg = False, self.manual_reason(res, a)
             if not ok:
-                card.decision = self.decision_skip(msg)
+                card.decision = self.decision_skip(msg, res)
                 if card.markup is UNSET:
                     card.markup = self.enter_skip_markup(sid)
             await self.send_card(card, png)
@@ -553,24 +596,53 @@ class Bot:
             return f"Активен Kill-Switch ({a['reason']})"
         if not self.state["auto"]:
             return "Авто-торговля выключена (/auto_off)"
-        if res["score"] < config.MIN_AUTO_SCORE:
-            return f"Скоринг {res['score']}/100 ниже порога авто-входа {config.MIN_AUTO_SCORE}"
+        if not res["gate_ok"]:
+            return (f"Фаза ФЛЭТ (ADX {res['adx']:.0f}): авто-вход только при разъедании плотности и ленте x{config.TPS_X_STRONG:g}+ "
+                    f"(сейчас: разъедание {'есть' if res['erosion'] else 'нет'}, лента x{res['tps_x']:.1f})")
+        if res["score"] < res["min_score"]:
+            return (f"Скоринг {res['score']}/100 ниже порога авто-входа {res['min_score']} "
+                    f"(фаза {'ТРЕНД' if res['phase'] == 'TREND' else 'ФЛЭТ'})")
         return "решение за трейдером"
 
     @staticmethod
-    def decision_skip(why):
-        return f"⏸ <b>РЕШЕНИЕ БОТА: ВХОД ПРОПУЩЕН (ожидание решения)</b>\nПричина: {esc(str(why).rstrip('.'))}."
+    def influence(r):
+        """Как фаза рынка, стакан и лента повлияли на балл, порог и размер тейк-профита."""
+        trend = r["phase"] == "TREND"
+        out = []
+        if trend:
+            out.append(f"• Фаза ТРЕНД (ADX {r['adx']:.0f}): порог авто-входа {r['min_score']}, TP = {r['tp_ratio']:g}×SL (+{r['tp_pct']:.2f}%), "
+                       f"безубыток с {r['be_x']:g}×SL")
+        else:
+            out.append(f"• Фаза ФЛЭТ (ADX {r['adx']:.0f}): порог ужесточён до {r['min_score']}, TP урезан до {r['tp_ratio']:g}×SL "
+                       f"(+{r['tp_pct']:.2f}% вместо +{r['sl_pct'] * config.TP_RATIO:.2f}%), безубыток раньше — с {r['be_x']:g}×SL; "
+                       f"авто только при разъедании и ленте x{config.TPS_X_STRONG:g}+")
+        e = r.get("erosion")
+        if e:
+            out.append(f"• Стакан: WALL_EROSION ${usd(e['usd'])} на {fp(e['price'])} → +{r['parts']['erosion']} б.")
+        elif r.get("spoof"):
+            out.append("• Стакан: плотность снята без сделок (SPOOFING) — проигнорирована, +0 б.")
+        else:
+            out.append("• Стакан: разъедания плотностей нет, +0 б.")
+        out.append(f"• Лента: x{r['tps_x']:.1f} к средней частоте сделок → +{r['parts']['tps']}/{config.TPS_MAX_PTS} б.")
+        if r["raw_score"] > 100:
+            out.append(f"• Сумма баллов {r['raw_score']} ограничена до 100")
+        return "\n".join(out)
 
-    @staticmethod
-    def decision_ok(r, auto, market):
+    def decision_skip(self, why, r=None):
+        txt = f"⏸ <b>РЕШЕНИЕ БОТА: ВХОД ПРОПУЩЕН (ожидание решения)</b>\nПричина: {esc(str(why).rstrip('.'))}."
+        return txt + ("\n" + self.influence(r) if r else "")
+
+    def decision_ok(self, r, auto, market):
         act = "ВХОД РЫНКОМ (цена уже в зоне отката)" if market else "ВЫСТАВЛЕНА ЛИМИТКА НА ОТКАТ"
         if not auto:
-            return (f"👤 <b>РЕШЕНИЕ ТРЕЙДЕРА: {act}</b>\n"
-                    f"Скоринг {r['score']}/100 (порог авто-входа {config.MIN_AUTO_SCORE}).")
-        book = "чистый стакан" if r["wall_ratio"] < 3 else f"стакан без блокирующих плит (x{r['wall_ratio']:.1f})"
-        return (f"🤖 <b>РЕШЕНИЕ БОТА: {act}</b>\n"
-                f"Причина: скоринг {r['score']}/100 ≥ порога {config.MIN_AUTO_SCORE}, тренд подтверждён по EMA50/200, "
-                f"{book}, перекос дельты {r['delta'] * 100:.0f}%.")
+            head = (f"👤 <b>РЕШЕНИЕ ТРЕЙДЕРА: {act}</b>\n"
+                    f"Скоринг {r['score']}/100 (порог авто-входа {r['min_score']}).")
+        else:
+            book = "чистый стакан" if r["wall_ratio"] < 3 else f"стакан без блокирующих плит (x{r['wall_ratio']:.1f})"
+            head = (f"🤖 <b>РЕШЕНИЕ БОТА: {act}</b>\n"
+                    f"Причина: скоринг {r['score']}/100 ≥ порога {r['min_score']}, тренд подтверждён по EMA50/200, "
+                    f"{book}, перекос дельты {r['delta'] * 100:.0f}%.")
+        return head + "\n" + self.influence(r)
 
     @staticmethod
     def sl_basis(r):
@@ -582,7 +654,7 @@ class Bot:
         return f"ATR×{config.ATR_MULT:g}" if r["vol_sl"] >= r["struct_sl"] else f"структура +{config.STRUCT_BUFFER_PCT:g}%"
 
     def format_card(self, r):
-        """Блоки 0–3 карточки (статичные). Блок 4 «Решение бота» и журнал дописывает Card.render()."""
+        """Блоки 0–3 + блок «Фаза рынка и лента» (статичные). «Решение бота» и журнал дописывает Card.render()."""
         up = r["side"] == "LONG"
         d = 1 if up else -1
         p = r["parts"]
@@ -592,7 +664,7 @@ class Bot:
         fee = config.FEE_MAKER_PCT + config.FEE_TAKER_PCT
         profit = notional * (r["tp_pct"] - fee) / 100
         risk = notional * (r["sl_pct"] + fee) / 100
-        be_trig = r["limit"] * (1 + d * r["sl_pct"] * config.BE_TRIGGER_X / 100)
+        be_trig = r["limit"] * (1 + d * r["sl_pct"] * r["be_x"] / 100)
         be_sl = r["limit"] * (1 + d * config.BE_OFFSET_PCT / 100)
         lvl = "4H High" if up else "4H Low"
         if r["reserve_broken"]:
@@ -603,6 +675,16 @@ class Bot:
         w = r["wall_ratio"]
         book = "чисто (стенки не обнаружены)" if w < 3 else f"встречная плита x{w:.1f} (ниже порога x{config.WALL_X:g}) ⚠️"
         trend = "Цена &gt; EMA50 &gt; EMA200 (восходящий)" if up else "Цена &lt; EMA50 &lt; EMA200 (нисходящий)"
+        phase = (f"📈 <b>ТРЕНД</b> (ADX: {r['adx']:.0f})" if r["phase"] == "TREND"
+                 else f"↔️ <b>ФЛЭТ</b> (ADX: {r['adx']:.0f} — режим повышенного фильтра)")
+        e = r.get("erosion")
+        if e:
+            ob = f"Разъедание плотности ${usd(e['usd'])} на {fp(e['price'])} 🔥"
+        elif r.get("spoof"):
+            ob = "плотность снята без сделок (спуфинг, проигнорировано)"
+        else:
+            ob = "чисто"
+        tps = r["tps"]
         return "\n".join([
             f"⚡️ <b>СИГНАЛ: #{r['symbol']} — {r['side']} {'🟢' if up else '🔴'}</b>",
             f"🕒 {utc:%d.%m %H:%M:%S} UTC | {msk:%H:%M:%S} Минск (UTC+{config.LOCAL_TZ_HOURS})",
@@ -613,20 +695,29 @@ class Bot:
             f"• Агрессия ленты (дельта): <b>{r['delta'] * 100:.0f}%</b> {'покупок' if up else 'продаж'}",
             f"• Фон BTC (2м): {r.get('btc2', 0.0):+.2f}% | Чистая альфа монеты: <b>{r['alpha']:+.2f}%</b>",
             "",
-            f"<b>2️⃣ Контекст и скоринг</b> — 🏆 <b>{r['score']}/100 баллов</b>",
+            f"<b>2️⃣ Контекст и скоринг</b> — 🏆 <b>{r['score']}/100 баллов</b>"
+            + (f" (сумма {r['raw_score']})" if r["raw_score"] > 100 else ""),
             f"• Объём {p['vol']}/25 · Дельта {p['delta']}/25 · Альфа {p['alpha']}/20 · Уровни {p['reserve']}/15 · Стакан {p['clean']}/15",
+            f"• Лента {p['tps']}/{config.TPS_MAX_PTS} · Разъедание плотности +{p['erosion']}",
             f"• Тренд: {trend} | 15м: {r['ch15']:+.1f}%",
             f"• Изменение за 24ч: {r['ch24']:+.1f}% | Фандинг: {r['funding'] * 100:+.4f}%",
             f"• Запас хода: {reserve}",
             f"• Стакан: {book} | откат от пика: {r['retrace_pct']:.0f}% (макс. {config.MAX_RETRACE_FROM_PEAK * 100:.0f}%)",
             "",
+            "<b>🧭 Фаза рынка, стакан и лента</b>",
+            f"• Фаза: {phase}",
+            f"• Скорость ленты: {tps:.0f} принта/сек (x{r['tps_x']:.1f}) | Спред: {r['spread_pct']:.2f}% | Стакан: {ob}"
+            if tps >= 10 else
+            f"• Скорость ленты: {tps:.1f} принта/сек (x{r['tps_x']:.1f}) | Спред: {r['spread_pct']:.2f}% | Стакан: {ob}",
+            f"• Ликвидность 5 уровней: ${r['liq5']:,.0f} (требуется ≥ x{config.LIQ_MULT:g} позиции)",
+            "",
             "<b>3️⃣ Торговый план</b>",
             f"• Пик импульса: <code>{fp(r['peak'])}</code>",
             f"• 🎯 <b>Лимитка входа (откат {int(config.PULLBACK_RETRACE_PCT * 100)}%):</b> <code>{fp(r['limit'])}</code> "
             f"(маржа ${config.MARGIN_USDT:g}, позиция ${notional:g}, плечо {config.LEVERAGE}x)",
-            f"• ✅ <b>Take-Profit (+{r['tp_pct']:.2f}%):</b> <code>{fp(r['tp_price'])}</code> (≈ +${profit:.2f} с комиссиями)",
+            f"• ✅ <b>Take-Profit (+{r['tp_pct']:.2f}% = {r['tp_ratio']:g}×SL):</b> <code>{fp(r['tp_price'])}</code> (≈ +${profit:.2f} с комиссиями)",
             f"• 🛑 <b>Stop-Loss (-{r['sl_pct']:.2f}%):</b> <code>{fp(r['sl_price'])}</code> (≈ -${risk:.2f}; {self.sl_basis(r)})",
-            f"• 🛡 Безубыток: при цене <code>{fp(be_trig)}</code> (+{r['sl_pct'] * config.BE_TRIGGER_X:.2f}%) "
+            f"• 🛡 Безубыток: при цене <code>{fp(be_trig)}</code> (+{r['sl_pct'] * r['be_x']:.2f}% = {r['be_x']:g}×SL) "
             f"стоп → <code>{fp(be_sl)}</code> (+{config.BE_OFFSET_PCT:.2f}%)",
         ])
 
@@ -644,6 +735,11 @@ class Bot:
         inst = self.api.instruments.get(sym)
         if not inst:
             return False, "нет данных инструмента"
+        bk = self.books.get(sym)
+        if bk is not None and bk.fresh(time.time()):   # перед входом ещё раз: спред и ликвидность в живом стакане
+            ok_ob, why_ob, _, _ = exec_check(bk.lists(10), config.MARGIN_USDT * config.LEVERAGE)
+            if not ok_ob:
+                return False, f"стакан: {why_ob}"
         fl = self.flows.get(sym)
         now = fl.last if fl and fl.last else res["price_now"]
         use_market = False
@@ -747,7 +843,7 @@ class Bot:
         self.positions[p.symbol] = {
             "symbol": p.symbol, "side": p.side, "entry": entry, "qty": p.cum_qty,
             "sl_pct": r["sl_pct"], "tp_pct": r["tp_pct"], "sl_price": r["sl_price"], "tp_price": r["tp_price"],
-            "be_done": False, "be_tries": 0, "opened": time.time(), "auto": p.auto, "manual_close": False,
+            "be_done": False, "be_tries": 0, "be_x": r.get("be_x", config.BE_TRIGGER_X), "opened": time.time(), "auto": p.auto, "manual_close": False,
         }
         self.set_phase(p.symbol, "open")
         self.save_state()
@@ -773,7 +869,7 @@ class Bot:
                         continue
                     d = 1 if pos["side"] == "LONG" else -1
                     pnl = (fl.last - pos["entry"]) / pos["entry"] * 100 * d
-                    if pnl >= pos["sl_pct"] * config.BE_TRIGGER_X:
+                    if pnl >= pos["sl_pct"] * pos.get("be_x", config.BE_TRIGGER_X):
                         await self.move_breakeven(sym, pos)
             except Exception:  # noqa: BLE001
                 log.exception("position_loop")
@@ -792,7 +888,7 @@ class Bot:
             return
         pos["be_done"], pos["sl_price"] = True, new_sl
         self.save_state()
-        await self.notify(sym, "🛡", f"СТОП В БЕЗУБЫТКЕ ({fp(new_sl)}): профит ≥ +{pos['sl_pct']*config.BE_TRIGGER_X:.2f}%, "
+        await self.notify(sym, "🛡", f"СТОП В БЕЗУБЫТКЕ ({fp(new_sl)}): профит ≥ +{pos['sl_pct']*pos.get('be_x', config.BE_TRIGGER_X):.2f}%, "
                                      f"стоп на +{config.BE_OFFSET_PCT:.2f}% от входа.")
 
     async def reconcile_loop(self):
