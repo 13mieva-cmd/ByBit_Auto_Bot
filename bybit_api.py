@@ -192,6 +192,19 @@ class BybitClient:
         }
         return await self.request("POST", "/v5/order/create", p, True)
 
+    async def place_market(self, symbol, side, qty: Decimal, sl, tp, link_id):
+        """Рыночный вход со встроенными SL/TP (кнопка «Войти», когда цена уже в зоне отката)."""
+        p = {
+            "category": "linear", "symbol": symbol,
+            "side": "Buy" if side == "LONG" else "Sell",
+            "orderType": "Market", "qty": self.qty_str(qty),
+            "timeInForce": "IOC", "positionIdx": 0,
+            "stopLoss": self.round_price(symbol, sl), "takeProfit": self.round_price(symbol, tp),
+            "tpslMode": "Full", "slTriggerBy": "LastPrice", "tpTriggerBy": "LastPrice",
+            "orderLinkId": link_id,
+        }
+        return await self.request("POST", "/v5/order/create", p, True)
+
     async def cancel_order(self, symbol, order_id):
         return await self.request("POST", "/v5/order/cancel",
                                   {"category": "linear", "symbol": symbol, "orderId": order_id}, True)

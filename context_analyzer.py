@@ -126,6 +126,8 @@ def analyze(sig, candles, book, tick=None):
         "score": score, "parts": parts, "ema50": e50, "ema200": e200, "ch15": ch15,
         "retrace_pct": retr * 100, "wall_ratio": wall, "reserve_dist": dist, "reserve_broken": broken,
         "reserve_level": lvl, "atr_pct": atr, "price_now": price,
+        "h4_high": max(c["h"] for c in closed), "h4_low": min(c["l"] for c in closed),
+        "btc2": sig.get("btc2", 0.0),
     })
     res.update(lv)
     return res, ""

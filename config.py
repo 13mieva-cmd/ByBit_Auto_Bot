@@ -78,7 +78,9 @@ BTC_ALPHA_MIN = 0.35
 MAX_24H_PUMP_FOR_SHORT = 8.0
 MAX_24H_DUMP_FOR_LONG = -8.0
 FUNDING_MAX = 0.0008          # 0.08%
-COOLDOWN_SEC = 240
+COOLDOWN_SEC = 240            # пауза после кандидата, если он отсеян на уровне 2
+CANCEL_COOLDOWN_SEC = _i("CANCEL_COOLDOWN_SEC", 300)   # лимитка отменена / нажат «Пропуск» / сигнал устарел
+TRADE_COOLDOWN_SEC = _i("TRADE_COOLDOWN_SEC", 600)     # сделка открыта и закрыта (SL / TP / вручную)
 WARMUP_SEC = _i("WARMUP_SEC", 300)  # пока буфер 5 минут не накоплен, сигналов нет
 
 # ---------- Уровень 2: контекст ----------
@@ -109,6 +111,10 @@ BE_OFFSET_PCT = 0.20
 DAILY_LOSS_LIMIT = _f("DAILY_LOSS_LIMIT_USDT", 15.0)
 MAX_CONSECUTIVE_STOPS = _i("MAX_CONSECUTIVE_STOPS", 3)
 AUTO_TRADE_DEFAULT = _b("AUTO_TRADE", False)
+
+# ---------- Карточка в Telegram ----------
+CHART_CANDLES = 50            # сколько минутных свечей на графике
+LOCAL_TZ_HOURS = 3            # Минск (UTC+3)
 
 # ---------- Бэктест ----------
 BACKTEST_SYMBOLS = _i("BACKTEST_SYMBOLS", 25)

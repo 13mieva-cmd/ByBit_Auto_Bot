@@ -2,13 +2,14 @@
 import asyncio
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
 import sys
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import websockets
@@ -41,6 +42,42 @@ def usd(x):
 def funding_quiet(ts):
     s = ts % 86400
     return any(abs(s - h * 3600) <= config.FUNDING_QUIET_SEC for h in (0, 8, 16, 24))
+
+
+MSK = timezone(timedelta(hours=config.LOCAL_TZ_HOURS))
+UNSET = object()   # «не менять» для кнопок карточки (None означает «убрать кнопки»)
+
+
+def hms():
+    return datetime.now(MSK).strftime("%H:%M:%S")
+
+
+def esc(s):
+    return html.escape(str(s), quote=False)
+
+
+class Card:
+    """Карточка сигнала в Telegram: статичные блоки 1–3, блок 4 «Решение бота» и живой журнал событий.
+    Лимит подписи к фото — 1024 символа, поэтому подробная карточка — текстовое сообщение под графиком
+    (до 4096 символов); редактируется editMessageText."""
+
+    def __init__(self, res, sid):
+        self.res, self.sid, self.symbol, self.ts = res, sid, res["symbol"], res["ts"]
+        self.body, self.decision = "", ""
+        self.journal = []
+        self.markup = UNSET
+        self.chat_id, self.msg_id = config.TG_CHAT_ID, None
+        self.done = False
+        self.lock = asyncio.Lock()
+
+    def render(self):
+        parts = [self.body]
+        if self.decision:
+            parts.append(self.decision)
+        if self.journal:
+            parts.append(f"📜 <b>Журнал сделки</b> <i>(время Минск, UTC+{config.LOCAL_TZ_HOURS})</i>\n"
+                         + "\n".join(self.journal[-14:]))
+        return "\n\n".join(parts)[:4000]
 
 
 class Flow:
@@ -96,6 +133,7 @@ class Pending:
         self.cancel_requested, self.cancel_reason = False, ""
         self.created = time.time()
         self.task = None
+        self.card, self.market = None, False
 
 
 class Bot:
@@ -107,8 +145,8 @@ class Bot:
         self.flows, self.tickers, self.symbols = {}, {}, []
         self.btc_hist = deque()
         self.btc_local = 0.0
-        self.block_until, self.inflight = {}, set()
-        self.pending, self.signals = {}, {}
+        self.symbol_state, self.inflight = {}, set()   # symbol_state[sym] = {phase: idle|signal|pending|open, until: ts}
+        self.pending, self.cards, self.active = {}, {}, {}   # active[sym] = Card монеты в работе
         self.private_task = None
         self.private_ok = False
         self.public_up = 0
@@ -173,6 +211,8 @@ class Bot:
                 self.spawn(self.public_ws(idx, ch + (["BTCUSDT"] if idx == 0 else [])))
             for coro in (self.ticker_loop(), self.position_loop(), self.reconcile_loop(), self.tg_loop()):
                 self.spawn(coro)
+            for s_ in self.positions:
+                self.set_phase(s_, "open")
             restored = len(self.positions)
             await self.tg.send(
                 f"🚀 <b>Бот запущен</b> | режим <b>{self.mode_label()}</b>\n"
@@ -306,7 +346,10 @@ class Bot:
         if vol4 < config.MIN_VOL_USD:
             return
         nowl = time.time()
-        if nowl < self.block_until.get(sym, 0) or sym in self.inflight:
+        st = self.symbol_state.get(sym)
+        if st and (st["phase"] != "idle" or nowl < st["until"]):   # в работе или на паузе
+            return
+        if sym in self.inflight or sym in self.positions or sym in self.pending:
             return
         if nowl - fl.since < config.WARMUP_SEC or funding_quiet(nowl):
             return
@@ -337,11 +380,9 @@ class Bot:
 
         # дальше — кандидат; при отказе блокируем монету на 10 с, чтобы не спамить проверками
         def reject(why):
-            self.block_until[sym] = nowl + 10
+            self.st(sym)["until"] = nowl + 10
             log.info("L1 отказ %s %s: %s", sym, side, why)
 
-        if sym in self.positions or sym in self.pending:
-            return
         if nowl - self.btc_local > 10 or not self.btc_hist:
             return reject("нет свежих данных BTC")
         ch2 = self.btc_change(config.BTC_GUARD_WINDOW)
@@ -360,16 +401,43 @@ class Bot:
         if (side == "LONG" and funding > config.FUNDING_MAX) or (side == "SHORT" and funding < -config.FUNDING_MAX):
             return reject(f"перегретый фандинг {funding*100:+.3f}%")
 
-        self.block_until[sym] = nowl + config.COOLDOWN_SEC
+        self.st(sym)["until"] = nowl + config.COOLDOWN_SEC
         self.inflight.add(sym)
         sig = {"symbol": sym, "side": side, "start": start, "peak": peak, "price": fl.last, "ratio": ratio,
-               "vol4": vol4, "delta": delta, "move": move, "alpha": alpha, "ch24": pct24, "funding": funding}
+               "vol4": vol4, "delta": delta, "move": move, "alpha": alpha, "ch24": pct24, "funding": funding, "btc2": ch2}
         log.info("L1 кандидат %s %s x%.1f Δ%.0f%% +%.2f%% α%.2f", sym, side, ratio, delta * 100, move, alpha)
         self.spawn(self.process_signal(sig))
 
+    # ---------- состояние монеты (symbol_state) ----------
+    def st(self, sym):
+        return self.symbol_state.setdefault(sym, {"phase": "idle", "until": 0.0})
+
+    def set_phase(self, sym, phase, cooldown=0):
+        s = self.st(sym)
+        s["phase"] = phase
+        if cooldown:
+            s["until"] = time.time() + cooldown
+
+    def release_symbol(self, sym, cooldown):
+        """Монета свободна, но на паузе: CANCEL_COOLDOWN_SEC после отмены, TRADE_COOLDOWN_SEC после сделки."""
+        self.set_phase(sym, "idle", cooldown)
+        self.active.pop(sym, None)
+
+    def purge_cards(self):
+        now = time.time()
+        for sid in [s for s, c in self.cards.items() if c.done and now - c.ts > 3600]:
+            self.cards.pop(sid, None)
+
     # ---------- Уровень 2 + карточка ----------
+    async def safe_chart(self, candles, res):
+        try:
+            return await build_chart(candles, res)
+        except Exception:  # noqa: BLE001
+            log.exception("build_chart")
+            return None
+
     async def process_signal(self, sig):
-        sym = sig["symbol"]
+        sym, card = sig["symbol"], None
         try:
             candles, book = await asyncio.gather(
                 self.api.klines(sym, "1", config.KLINES_LIMIT), self.api.orderbook(sym, 25))
@@ -381,84 +449,234 @@ class Bot:
             res["ts"] = time.time()
             sid = str(int(res["ts"] * 1000) % 10 ** 9)
             res["sid"] = sid
-            self.signals[sid] = res
-            for k in [k for k, v in self.signals.items() if time.time() - v["ts"] > 900]:
-                self.signals.pop(k, None)
+            card = Card(res, sid)
+            card.body = self.format_card(res)
+            self.cards[sid] = card
+            self.active[sym] = card
+            self.set_phase(sym, "signal")      # с этого момента монета заблокирована для новых сигналов
+            self.purge_cards()
             a = self.acct()
-            auto = (self.state["auto"] and res["score"] >= config.MIN_AUTO_SCORE and not a["kill"])
-            if auto:
-                note, markup = "🤖 АВТО-вход (скоринг ≥ порога)", self.close_markup(sym)
+            auto = self.state["auto"] and res["score"] >= config.MIN_AUTO_SCORE and not a["kill"]
+            if auto:  # ордер и график готовятся параллельно — не теряем секунды на отрисовке
+                png, ent = await asyncio.gather(self.safe_chart(candles, res), self.place_entry(res, True, card),
+                                                return_exceptions=True)
+                if isinstance(ent, Exception):
+                    log.error("auto place_entry %s: %r", sym, ent)
+                    ok, msg = False, "внутренняя ошибка при выставлении ордера"
+                else:
+                    ok, msg = ent
+                if isinstance(png, Exception):
+                    png = None
             else:
-                why_not = ("Kill-Switch" if a["kill"] else "авто выкл" if not self.state["auto"]
-                           else f"скоринг ниже {config.MIN_AUTO_SCORE}")
-                note = f"👆 Ручной режим ({why_not})"
-                markup = {"inline_keyboard": [[{"text": "✅ ВОЙТИ (Лимит на откат)", "callback_data": f"enter:{sid}"}],
-                                              [{"text": "🛑 ЗАКРЫТЬ СДЕЛКУ", "callback_data": f"x:{sym}"}]]}
-            png = await build_chart(candles, res)
-            await self.tg.send_photo(png, self.format_card(res, note), markup)
-            if auto:
-                ok, msg = await self.place_entry(res, auto=True)
-                if not ok:
-                    await self.tg.send(f"🤖 АВТО: ⚠️ {sym}: вход не выставлен — {msg}")
+                png = await self.safe_chart(candles, res)
+                ok, msg = False, self.manual_reason(res, a)
+            if not ok:
+                card.decision = self.decision_skip(msg)
+                if card.markup is UNSET:
+                    card.markup = self.enter_skip_markup(sid)
+            await self.send_card(card, png)
+            if not ok and not card.done and self.active.get(sym) is card:
+                self.spawn(self.expire_signal(card))
         except Exception:  # noqa: BLE001
             log.exception("process_signal %s", sym)
+            if card is not None and card.msg_id is None and sym not in self.pending and sym not in self.positions:
+                self.release_symbol(sym, config.CANCEL_COOLDOWN_SEC)
         finally:
             self.inflight.discard(sym)
 
-    @staticmethod
-    def close_markup(sym):
-        return {"inline_keyboard": [[{"text": "🛑 СНЯТЬ / ЗАКРЫТЬ", "callback_data": f"x:{sym}"}]]}
+    async def send_card(self, card, png):
+        """Фото с графиком + текстовая карточка (она редактируется по ходу сделки)."""
+        r = card.res
+        async with card.lock:
+            if card.markup is UNSET:
+                card.markup = None
+            photo = None
+            if png:
+                cap = (f"<b>{r['symbol']}</b> · {r['side']} {'🟢' if r['side'] == 'LONG' else '🔴'} · "
+                       f"🏆 {r['score']}/100\n🎯 {fp(r['limit'])} · ✅ {fp(r['tp_price'])} · 🛑 {fp(r['sl_price'])}")
+                photo = await self.tg.send_photo(png, cap)
+            res = await self.tg.send(card.render(), card.markup,
+                                     reply_to=photo.get("message_id") if isinstance(photo, dict) else None)
+            card.msg_id = res.get("message_id") if isinstance(res, dict) else None
+            if card.msg_id is None:
+                log.warning("Карточка %s не отправлена — журнал в Telegram вестись не будет", card.symbol)
 
-    def format_card(self, r, note):
+    async def card_update(self, card, emoji=None, text=None, markup=UNSET, decision=None, done=False):
+        """Добавляет строку в журнал карточки и редактирует сообщение (editMessageText)."""
+        if card is None:
+            return
+        async with card.lock:
+            if text:
+                card.journal.append(f"{emoji} [{hms()}] {esc(text)}")
+            if markup is not UNSET:
+                card.markup = markup
+            if decision is not None:
+                card.decision = decision
+            if done:
+                card.done, card.markup = True, None
+            if card.msg_id is None:      # карточка ещё не отправлена — send_card отрисует всё сам
+                return
+            await self.tg.edit_text(card.chat_id, card.msg_id, card.render(), card.markup)
+
+    async def notify(self, sym, emoji, text, **kw):
+        card = self.active.get(sym)
+        if card:
+            await self.card_update(card, emoji, text, **kw)
+        else:   # позиция восстановлена после перезапуска — карточки в памяти нет
+            await self.tg.send(f"{emoji} <b>{sym}</b>: {esc(text)}")
+
+    async def expire_signal(self, card):
+        await asyncio.sleep(max(0.0, card.ts + config.SIGNAL_MAX_AGE_SEC - time.time()))
+        if card.done or self.active.get(card.symbol) is not card or self.st(card.symbol)["phase"] != "signal":
+            return
+        self.release_symbol(card.symbol, config.CANCEL_COOLDOWN_SEC)
+        await self.card_update(card, "⌛", f"СИГНАЛ УСТАРЕЛ: нет решения за {config.SIGNAL_MAX_AGE_SEC}с, "
+                                          f"пауза по монете {config.CANCEL_COOLDOWN_SEC // 60} мин", done=True)
+
+    # ---------- кнопки ----------
+    @staticmethod
+    def enter_skip_markup(sid):
+        return {"inline_keyboard": [[{"text": "✅ ВОЙТИ В СДЕЛКУ", "callback_data": f"enter:{sid}"},
+                                     {"text": "⏭ ПРОПУСК", "callback_data": f"skip:{sid}"}]]}
+
+    @staticmethod
+    def skip_markup(sid):
+        return {"inline_keyboard": [[{"text": "⏭ ПРОПУСК (снять лимитку)", "callback_data": f"skip:{sid}"}]]}
+
+    @staticmethod
+    def exit_markup(sym):
+        return {"inline_keyboard": [[{"text": "🛑 ВЫЙТИ ИЗ СДЕЛКИ (Рынок)", "callback_data": f"x:{sym}"}]]}
+
+    # ---------- тексты карточки ----------
+    def manual_reason(self, res, a):
+        if a["kill"]:
+            return f"Активен Kill-Switch ({a['reason']})"
+        if not self.state["auto"]:
+            return "Авто-торговля выключена (/auto_off)"
+        if res["score"] < config.MIN_AUTO_SCORE:
+            return f"Скоринг {res['score']}/100 ниже порога авто-входа {config.MIN_AUTO_SCORE}"
+        return "решение за трейдером"
+
+    @staticmethod
+    def decision_skip(why):
+        return f"⏸ <b>РЕШЕНИЕ БОТА: ВХОД ПРОПУЩЕН (ожидание решения)</b>\nПричина: {esc(str(why).rstrip('.'))}."
+
+    @staticmethod
+    def decision_ok(r, auto, market):
+        act = "ВХОД РЫНКОМ (цена уже в зоне отката)" if market else "ВЫСТАВЛЕНА ЛИМИТКА НА ОТКАТ"
+        if not auto:
+            return (f"👤 <b>РЕШЕНИЕ ТРЕЙДЕРА: {act}</b>\n"
+                    f"Скоринг {r['score']}/100 (порог авто-входа {config.MIN_AUTO_SCORE}).")
+        book = "чистый стакан" if r["wall_ratio"] < 3 else f"стакан без блокирующих плит (x{r['wall_ratio']:.1f})"
+        return (f"🤖 <b>РЕШЕНИЕ БОТА: {act}</b>\n"
+                f"Причина: скоринг {r['score']}/100 ≥ порога {config.MIN_AUTO_SCORE}, тренд подтверждён по EMA50/200, "
+                f"{book}, перекос дельты {r['delta'] * 100:.0f}%.")
+
+    @staticmethod
+    def sl_basis(r):
+        raw = max(r["vol_sl"], r["struct_sl"])
+        if raw < config.MIN_SL_PCT:
+            return f"минимум коридора {config.MIN_SL_PCT:g}%"
+        if raw > config.MAX_SL_PCT:
+            return f"максимум коридора {config.MAX_SL_PCT:g}%"
+        return f"ATR×{config.ATR_MULT:g}" if r["vol_sl"] >= r["struct_sl"] else f"структура +{config.STRUCT_BUFFER_PCT:g}%"
+
+    def format_card(self, r):
+        """Блоки 0–3 карточки (статичные). Блок 4 «Решение бота» и журнал дописывает Card.render()."""
         up = r["side"] == "LONG"
+        d = 1 if up else -1
         p = r["parts"]
+        utc = datetime.now(timezone.utc)
+        msk = utc.astimezone(MSK)
+        notional = config.MARGIN_USDT * config.LEVERAGE
+        fee = config.FEE_MAKER_PCT + config.FEE_TAKER_PCT
+        profit = notional * (r["tp_pct"] - fee) / 100
+        risk = notional * (r["sl_pct"] + fee) / 100
+        be_trig = r["limit"] * (1 + d * r["sl_pct"] * config.BE_TRIGGER_X / 100)
+        be_sl = r["limit"] * (1 + d * config.BE_OFFSET_PCT / 100)
         lvl = "4H High" if up else "4H Low"
-        reserve = "пробит ✅" if r["reserve_broken"] else f"{r['reserve_dist']:.2f}% {'✅' if r['reserve_dist'] >= 1.5 else '⚠️'}"
-        book = "стакан чист" if r["wall_ratio"] < 4 else "плита в стакане ⚠️"
+        if r["reserve_broken"]:
+            reserve = f"{lvl} {fp(r['reserve_level'])} уже пробит ✅"
+        else:
+            reserve = (f"{r['reserve_dist']:.2f}% до {lvl} ({fp(r['reserve_level'])}) "
+                       f"{'✅' if r['reserve_dist'] >= 1.5 else '⚠️'}")
+        w = r["wall_ratio"]
+        book = "чисто (стенки не обнаружены)" if w < 3 else f"встречная плита x{w:.1f} (ниже порога x{config.WALL_X:g}) ⚠️"
+        trend = "Цена &gt; EMA50 &gt; EMA200 (восходящий)" if up else "Цена &lt; EMA50 &lt; EMA200 (нисходящий)"
         return "\n".join([
-            f"{'🟢' if up else '🔴'} <b>{r['side']} {r['symbol']}</b> · 🏆 Скоринг: <b>{r['score']}/100</b>",
-            f"📈 Тренд EMA {'▲ UP' if up else '▼ DOWN'}: EMA50 {fp(r['ema50'])} · EMA200 {fp(r['ema200'])} | 15м {r['ch15']:+.1f}% | 24ч {r['ch24']:+.1f}%",
-            f"⚡ Импульс {r['move']:+.2f}% за 4с | объём x{r['ratio']:.1f} (${usd(r['vol4'])}) | дельта {r['delta']*100:.0f}% | альфа {r['alpha']:+.2f}%",
-            f"📏 до {lvl}: {reserve} | откат {r['retrace_pct']:.0f}% | {book} (макс x{r['wall_ratio']:.1f})",
-            f"<i>объём {p['vol']}/25 · дельта {p['delta']}/25 · альфа {p['alpha']}/20 · запас {p['reserve']}/15 · стакан {p['clean']}/15</i>",
-            f"🔺 Пик импульса: <b>{fp(r['peak'])}</b>",
-            f"🎯 Лимитка на откат (-{int(config.PULLBACK_RETRACE_PCT*100)}%): <b>{fp(r['limit'])}</b> (ждём {config.ORDER_TTL}с)",
-            f"TP {fp(r['tp_price'])} (+{r['tp_pct']:.2f}%) | SL {fp(r['sl_price'])} (-{r['sl_pct']:.2f}%)",
-            note,
+            f"⚡️ <b>СИГНАЛ: #{r['symbol']} — {r['side']} {'🟢' if up else '🔴'}</b>",
+            f"🕒 {utc:%d.%m %H:%M:%S} UTC | {msk:%H:%M:%S} Минск (UTC+{config.LOCAL_TZ_HOURS})",
+            "",
+            "<b>1️⃣ Метрики аномалии</b>",
+            f"• Импульс: <b>{r['move']:+.2f}%</b> за {config.WINDOW_SEC} сек (<code>{fp(r['start'])}</code> → <code>{fp(r['peak'])}</code>)",
+            f"• Объём за {config.WINDOW_SEC}с: <b>${r['vol4']:,.0f}</b> (<b>x{r['ratio']:.1f}</b> от 5-минутной нормы)",
+            f"• Агрессия ленты (дельта): <b>{r['delta'] * 100:.0f}%</b> {'покупок' if up else 'продаж'}",
+            f"• Фон BTC (2м): {r.get('btc2', 0.0):+.2f}% | Чистая альфа монеты: <b>{r['alpha']:+.2f}%</b>",
+            "",
+            f"<b>2️⃣ Контекст и скоринг</b> — 🏆 <b>{r['score']}/100 баллов</b>",
+            f"• Объём {p['vol']}/25 · Дельта {p['delta']}/25 · Альфа {p['alpha']}/20 · Уровни {p['reserve']}/15 · Стакан {p['clean']}/15",
+            f"• Тренд: {trend} | 15м: {r['ch15']:+.1f}%",
+            f"• Изменение за 24ч: {r['ch24']:+.1f}% | Фандинг: {r['funding'] * 100:+.4f}%",
+            f"• Запас хода: {reserve}",
+            f"• Стакан: {book} | откат от пика: {r['retrace_pct']:.0f}% (макс. {config.MAX_RETRACE_FROM_PEAK * 100:.0f}%)",
+            "",
+            "<b>3️⃣ Торговый план</b>",
+            f"• Пик импульса: <code>{fp(r['peak'])}</code>",
+            f"• 🎯 <b>Лимитка входа (откат {int(config.PULLBACK_RETRACE_PCT * 100)}%):</b> <code>{fp(r['limit'])}</code> "
+            f"(маржа ${config.MARGIN_USDT:g}, позиция ${notional:g}, плечо {config.LEVERAGE}x)",
+            f"• ✅ <b>Take-Profit (+{r['tp_pct']:.2f}%):</b> <code>{fp(r['tp_price'])}</code> (≈ +${profit:.2f} с комиссиями)",
+            f"• 🛑 <b>Stop-Loss (-{r['sl_pct']:.2f}%):</b> <code>{fp(r['sl_price'])}</code> (≈ -${risk:.2f}; {self.sl_basis(r)})",
+            f"• 🛡 Безубыток: при цене <code>{fp(be_trig)}</code> (+{r['sl_pct'] * config.BE_TRIGGER_X:.2f}%) "
+            f"стоп → <code>{fp(be_sl)}</code> (+{config.BE_OFFSET_PCT:.2f}%)",
         ])
 
-    # ---------- Уровень 3: лимитный вход ----------
-    async def place_entry(self, res, auto):
+    # ---------- Уровень 3: вход (лимит на откат или рынок, если цена уже в зоне отката) ----------
+    async def place_entry(self, res, auto, card=None, market_zone=False):
         sym, side = res["symbol"], res["side"]
         a = self.acct()
         if a["kill"]:
-            return False, "Kill-Switch активен (/unlock или Сброс)"
+            return False, "Активен Kill-Switch (/unlock или Сброс)"
         if sym in self.positions or sym in self.pending:
             return False, "по монете уже есть сделка или ордер"
-        if len(self.positions) + len(self.pending) >= config.MAX_OPEN_TRADES:
-            return False, f"лимит одновременных сделок ({config.MAX_OPEN_TRADES})"
+        busy = len(self.positions) + len(self.pending)
+        if busy >= config.MAX_OPEN_TRADES:
+            return False, f"Достигнут лимит активных позиций ({busy}/{config.MAX_OPEN_TRADES})"
         inst = self.api.instruments.get(sym)
         if not inst:
             return False, "нет данных инструмента"
-        qty = self.api.round_qty(sym, Decimal(str(config.MARGIN_USDT * config.LEVERAGE)) / Decimal(str(res["limit"])))
-        if qty < inst["min_qty"] or qty * Decimal(str(res["limit"])) < inst["min_notional"]:
+        fl = self.flows.get(sym)
+        now = fl.last if fl and fl.last else res["price_now"]
+        use_market = False
+        if market_zone:
+            in_zone = now <= res["limit"] if side == "LONG" else now >= res["limit"]
+            if in_zone:
+                if (side == "LONG" and now <= res["sl_price"]) or (side == "SHORT" and now >= res["sl_price"]):
+                    return False, "цена уже за уровнем Stop-Loss"
+                use_market = True
+        ref = now if use_market else res["limit"]
+        qty = self.api.round_qty(sym, Decimal(str(config.MARGIN_USDT * config.LEVERAGE)) / Decimal(str(ref)))
+        if qty < inst["min_qty"] or qty * Decimal(str(ref)) < inst["min_notional"]:
             return False, f"объём {qty} меньше минимума биржи"
         try:
             await self.api.setup_symbol(sym, config.LEVERAGE)
-            r = await self.api.place_limit(sym, side, qty, res["limit"], res["sl_price"], res["tp_price"],
-                                           f"eve{int(time.time()*1000)}")
+            link = f"eve{int(time.time() * 1000)}"
+            if use_market:
+                r = await self.api.place_market(sym, side, qty, res["sl_price"], res["tp_price"], link)
+            else:
+                r = await self.api.place_limit(sym, side, qty, res["limit"], res["sl_price"], res["tp_price"], link)
         except BybitError as e:
             return False, f"Bybit: {e.msg} ({e.code})"
         p = Pending(res, r["orderId"], float(qty), auto, res["price"])
+        p.card, p.market = card, use_market
         self.pending[sym] = p
+        self.set_phase(sym, "pending")
         p.task = self.spawn(self.monitor_pending(p))
-        now = self.flows[sym].last if sym in self.flows else res["price_now"]
-        await self.tg.send(
-            f"{'🤖 АВТО: ' if auto else ''}⏳ <b>{side} {sym}</b>: лимитка на откате @ {fp(res['limit'])} "
-            f"(-{int(config.PULLBACK_RETRACE_PCT*100)}% от пика импульса)\n"
-            f"Сейчас {fp(now)} | ждём {config.ORDER_TTL}с, затем отмена\n"
-            f"SL {fp(res['sl_price'])} (-{res['sl_pct']:.2f}%) | TP {fp(res['tp_price'])} (+{res['tp_pct']:.2f}%)",
-            self.close_markup(sym))
+        if use_market:
+            line = ("⚡", f"Цена {fp(now)} уже в зоне отката — вход рынком, SL/TP выставлены")
+        else:
+            line = ("⏳", f"Лимитка выставлена @ {fp(res['limit'])}, ждем откат ({config.ORDER_TTL}с)...")
+        await self.card_update(card, *line, markup=self.skip_markup(card.sid) if card else UNSET,
+                               decision=self.decision_ok(res, auto, use_market))
         return True, ""
 
     async def refresh_order(self, p):
@@ -479,7 +697,7 @@ class Bot:
                     reason = p.cancel_reason or "отмена вручную"
                     break
                 if self.btc_against(p.side):
-                    reason = "BTC развернулся против ордера"
+                    reason = "разворот BTC против сделки"
                     break
                 if p.status == "Filled":
                     break
@@ -494,7 +712,7 @@ class Bot:
                     if p.status == "Filled":
                         break
             else:
-                reason = f"таймаут {config.ORDER_TTL}с"
+                reason = f"цена ушла без отката (таймаут {config.ORDER_TTL}с)"
             if p.status != "Filled":
                 try:
                     await self.api.cancel_order(sym, p.order_id)
@@ -508,11 +726,20 @@ class Bot:
             if p.cum_qty > 0:
                 await self.on_entry_filled(p, partial=(p.status != "Filled"))
             else:
-                await self.tg.send(f"{'🤖 АВТО: ' if p.auto else ''}❌ <b>{sym}</b>: лимитка снята — {reason or 'не исполнена'}")
+                self.release_symbol(sym, config.CANCEL_COOLDOWN_SEC)
+                if reason == "SKIP":
+                    await self.card_update(p.card, "⏭", "ПРОПУЩЕНО ПОЛЬЗОВАТЕЛЕМ (лимитка снята, "
+                                           f"пауза по монете {config.CANCEL_COOLDOWN_SEC // 60} мин)", done=True)
+                else:
+                    await self.card_update(p.card, "⚪️", f"ОРДЕР ОТМЕНЕН: {reason or 'не исполнен'}", done=True)
         except Exception:  # noqa: BLE001
             log.exception("monitor_pending %s", sym)
         finally:
             self.pending.pop(sym, None)
+            if sym not in self.positions and self.st(sym)["phase"] == "pending":  # страховка от зависшей блокировки
+                self.release_symbol(sym, config.CANCEL_COOLDOWN_SEC)
+                if p.card and not p.card.done:
+                    await self.card_update(p.card, "⚠️", "ОРДЕР СНЯТ: внутренняя ошибка мониторинга", done=True)
 
     async def on_entry_filled(self, p, partial):
         r = p.res
@@ -522,15 +749,16 @@ class Bot:
             "sl_pct": r["sl_pct"], "tp_pct": r["tp_pct"], "sl_price": r["sl_price"], "tp_price": r["tp_price"],
             "be_done": False, "be_tries": 0, "opened": time.time(), "auto": p.auto, "manual_close": False,
         }
+        self.set_phase(p.symbol, "open")
         self.save_state()
         sgn = 1 if p.side == "LONG" else -1
         better = (p.sig_price - entry) / p.sig_price * 100 * sgn
-        await self.tg.send(
-            f"{'🤖 АВТО: ' if p.auto else ''}✅ <b>{p.symbol}</b>: вход на откате исполнен"
-            f"{' (частично, остаток отменён)' if partial else ''}\n"
-            f"Qty {p.cum_qty:g} @ {fp(entry)} — на {better:.2f}% {'выгоднее' if better >= 0 else 'хуже'} цены сигнала\n"
-            f"SL {fp(r['sl_price'])} | TP {fp(r['tp_price'])} | безубыток при +{r['sl_pct']*config.BE_TRIGGER_X:.2f}%",
-            self.close_markup(p.symbol))
+        await self.card_update(
+            p.card, "🟢",
+            f"ВХОД ИСПОЛНЕН по {fp(entry)}! Сделка в работе. Qty {p.cum_qty:g}"
+            f"{' (частично, остаток отменён)' if partial else ''}; на {abs(better):.2f}% "
+            f"{'выгоднее' if better >= 0 else 'хуже'} цены сигнала.",
+            markup=self.exit_markup(p.symbol))
 
     # ---------- сопровождение позиций ----------
     async def position_loop(self):
@@ -564,8 +792,8 @@ class Bot:
             return
         pos["be_done"], pos["sl_price"] = True, new_sl
         self.save_state()
-        await self.tg.send(f"🔒 <b>{sym}</b>: профит ≥ +{pos['sl_pct']*config.BE_TRIGGER_X:.2f}% — SL перенесён на "
-                           f"{fp(new_sl)} (+{config.BE_OFFSET_PCT:.2f}% от входа).")
+        await self.notify(sym, "🛡", f"СТОП В БЕЗУБЫТКЕ ({fp(new_sl)}): профит ≥ +{pos['sl_pct']*config.BE_TRIGGER_X:.2f}%, "
+                                     f"стоп на +{config.BE_OFFSET_PCT:.2f}% от входа.")
 
     async def reconcile_loop(self):
         while True:
@@ -627,10 +855,14 @@ class Bot:
                                      "auto": pos.get("auto", False)})
         self.state["trades"] = self.state["trades"][-500:]
         self.save_state()
-        await self.tg.send(f"{'💰' if pnl >= 0 else '🔻'} <b>{sym}</b> закрыта: {reason}"
-                           f"{' 🤖' if pos.get('auto') else ''}\n"
-                           f"PnL сделки: {money(pnl)} USDT{' (оценка)' if estimated else ''} | за день: {money(a['pnl'])} USDT | "
-                           f"стопов подряд: {a['stops']}")
+        card = self.active.get(sym)
+        self.release_symbol(sym, config.TRADE_COOLDOWN_SEC)   # отработанный импульс — пауза по монете
+        text = (f"СДЕЛКА ЗАКРЫТА ({reason}) | Итоговый PnL: {money(pnl)} USDT{' (оценка)' if estimated else ''} "
+                f"{'✅' if pnl > 0 else '❌'} | день: {money(a['pnl'])} USDT | стопов подряд: {a['stops']}")
+        if card:
+            await self.card_update(card, "🏁", text, done=True)
+        else:
+            await self.tg.send(f"🏁 <b>{sym}</b>: {esc(text)}")
         await self.check_kill()
 
     async def check_kill(self):
@@ -758,25 +990,63 @@ class Bot:
         if chat != config.TG_CHAT_ID:
             return
         data = cb.get("data", "")
-        await self.tg.answer_cb(cb["id"])
-        if data.startswith("enter:"):
-            res = self.signals.get(data[6:])
-            if not res:
-                await self.tg.send("⚠️ Сигнал не найден или устарел.")
-            elif time.time() - res["ts"] > config.SIGNAL_MAX_AGE_SEC:
-                await self.tg.send(f"⚠️ {res['symbol']}: сигнал устарел (> {config.SIGNAL_MAX_AGE_SEC}с), вход отменён.")
-            else:
-                ok, why = await self.place_entry(res, auto=False)
-                if ok:
-                    await self.tg.edit_markup(chat, msg.get("message_id"), self.close_markup(res["symbol"]))
-                else:
-                    await self.tg.send(f"⚠️ {res['symbol']}: вход не выставлен — {why}")
-        elif data.startswith("x:"):
-            await self.tg.send(await self.close_or_cancel(data[2:]))
-        elif data == "live_yes":
-            await self.tg.send(await self.switch_mode("MAINNET"))
-        elif data == "live_no":
-            await self.tg.send("Отменено, остаёмся в текущем режиме.")
+        toast, alert = "", False
+        try:
+            if data.startswith("enter:"):
+                toast, alert = await self.cb_enter(data[6:])
+            elif data.startswith("skip:"):
+                toast, alert = await self.cb_skip(data[5:])
+            elif data.startswith("x:"):
+                toast = await self.close_or_cancel(data[2:])
+            elif data == "live_yes":
+                await self.tg.send(await self.switch_mode("MAINNET"))
+            elif data == "live_no":
+                await self.tg.send("Отменено, остаёмся в текущем режиме.")
+        except Exception:  # noqa: BLE001
+            log.exception("on_callback")
+            toast, alert = "Ошибка, подробности в логах", True
+        finally:
+            await self.tg.answer_cb(cb["id"], toast[:190], alert)
+
+    def live_card(self, sid):
+        card = self.cards.get(sid)
+        if not card or card.done or self.active.get(card.symbol) is not card:
+            return None
+        return card
+
+    async def cb_enter(self, sid):
+        card = self.live_card(sid)
+        if not card:
+            return "Карточка уже неактуальна", True
+        sym = card.symbol
+        if sym in self.positions:
+            return "Сделка уже в работе", False
+        if sym in self.pending:
+            return "Ордер уже выставлен", False
+        if time.time() - card.ts > config.SIGNAL_MAX_AGE_SEC:
+            self.release_symbol(sym, config.CANCEL_COOLDOWN_SEC)
+            await self.card_update(card, "⌛", f"СИГНАЛ УСТАРЕЛ (больше {config.SIGNAL_MAX_AGE_SEC}с), вход отменён", done=True)
+            return "Сигнал устарел", True
+        ok, why = await self.place_entry(card.res, False, card, market_zone=True)
+        if not ok:
+            await self.card_update(card, "⚠️", f"Вход не выставлен: {why}")
+            return why[:150], True
+        return "Ордер отправлен", False
+
+    async def cb_skip(self, sid):
+        card = self.live_card(sid)
+        if not card:
+            return "Карточка уже неактуальна", True
+        sym = card.symbol
+        if sym in self.pending:    # лимитку снимет monitor_pending и допишет в журнал, пауза 5 минут
+            p = self.pending[sym]
+            p.cancel_requested, p.cancel_reason = True, "SKIP"
+            return "Снимаю лимитку…", False
+        if sym in self.positions:
+            return "Позиция уже открыта — используйте «Выйти»", True
+        self.release_symbol(sym, config.CANCEL_COOLDOWN_SEC)
+        await self.card_update(card, "⏭", f"ПРОПУЩЕНО ПОЛЬЗОВАТЕЛЕМ (пауза по монете {config.CANCEL_COOLDOWN_SEC // 60} мин)", done=True)
+        return "Пропущено", False
 
     async def close_or_cancel(self, sym):
         if sym in self.pending:
@@ -791,7 +1061,8 @@ class Bot:
                     return f"{sym}: позиция уже закрыта."
                 self.positions[sym]["manual_close"] = True
                 await self.api.close_market(sym, ps[0]["side"], ps[0]["size"])
-                return f"🛑 {sym}: закрываю по рынку (reduceOnly)…"
+                await self.card_update(self.active.get(sym), "🛑", "Закрытие по рынку отправлено (reduceOnly)…", markup=None)
+                return f"🛑 {sym}: закрываю по рынку…"
             except BybitError as e:
                 return f"⚠️ {sym}: не удалось закрыть — {e.msg} ({e.code})"
         return f"По {sym} нет активной сделки или ордера."

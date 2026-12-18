@@ -56,7 +56,7 @@ class Telegram:
             return None
         return js.get("result")
 
-    async def send(self, text, markup=None, chat_id=None):
+    async def send(self, text, markup=None, chat_id=None, reply_to=None):
         chat = chat_id or self.chat_id
         if not chat:
             return None
@@ -66,6 +66,8 @@ class Telegram:
             data = {"chat_id": chat, "text": ch, "parse_mode": "HTML", "disable_web_page_preview": True}
             if markup and i == len(chunks) - 1:
                 data["reply_markup"] = markup
+            if reply_to and i == 0:
+                data["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
             res = await self._post("sendMessage", data)
         return res
 
@@ -85,6 +87,17 @@ class Telegram:
         if res is None:
             res = await self.send(caption, markup)
         return res
+
+    async def edit_text(self, chat_id, message_id, text, markup=None):
+        """Редактирование текста карточки; markup=None снимает кнопки."""
+        return await self._post("editMessageText", {
+            "chat_id": chat_id, "message_id": message_id, "text": text[:4096], "parse_mode": "HTML",
+            "disable_web_page_preview": True, "reply_markup": markup or {"inline_keyboard": []}})
+
+    async def edit_caption(self, chat_id, message_id, caption, markup=None):
+        return await self._post("editMessageCaption", {
+            "chat_id": chat_id, "message_id": message_id, "caption": caption[:1024], "parse_mode": "HTML",
+            "reply_markup": markup or {"inline_keyboard": []}})
 
     async def answer_cb(self, cb_id, text="", alert=False):
         return await self._post("answerCallbackQuery", {"callback_query_id": cb_id, "text": text, "show_alert": alert})
