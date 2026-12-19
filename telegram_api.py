@@ -13,6 +13,7 @@ MAIN_KEYBOARD = {
         [{"text": "Подключить авто-торговлю"}, {"text": "Отключить авто-торговлю"}],
         [{"text": "Включить live trading"}, {"text": "Выключить live trading"}],
         [{"text": "Я вышел"}, {"text": "Сброс"}],
+        [{"text": "Экспорт"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
@@ -23,7 +24,7 @@ COMMANDS = [
     ("backtest", "Бэктест (приближённый)"), ("auto_on", "Включить авто-торговлю"),
     ("auto_off", "Выключить авто-торговлю"), ("live_on", "Включить live trading"),
     ("live_off", "Выключить live trading (DEMO)"), ("exited", "Я вышел из сделки вручную"),
-    ("unlock", "Снять Kill-Switch"), ("reset", "Сброс PnL и Kill-Switch"),
+    ("unlock", "Снять Kill-Switch"), ("export", "Выгрузить сделки (CSV + state.json)"), ("reset", "Сброс PnL и Kill-Switch"),
 ]
 
 
@@ -98,6 +99,14 @@ class Telegram:
         return await self._post("editMessageCaption", {
             "chat_id": chat_id, "message_id": message_id, "caption": caption[:1024], "parse_mode": "HTML",
             "reply_markup": markup or {"inline_keyboard": []}})
+
+    async def send_document(self, data: bytes, filename, caption=""):
+        form = aiohttp.FormData()
+        form.add_field("chat_id", self.chat_id)
+        if caption:
+            form.add_field("caption", caption[:1000])
+        form.add_field("document", data, filename=filename, content_type="application/octet-stream")
+        return await self._post("sendDocument", form=form)
 
     async def answer_cb(self, cb_id, text="", alert=False):
         return await self._post("answerCallbackQuery", {"callback_query_id": cb_id, "text": text, "show_alert": alert})

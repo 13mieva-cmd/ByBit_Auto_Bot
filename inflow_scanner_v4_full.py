@@ -1,6 +1,7 @@
 """Главный оркестратор: WS-потоки, детектор аномалий, ордера, позиции, Kill-Switch, Telegram."""
 import asyncio
 import hashlib
+import csv
 import hmac
 import html
 import json
@@ -43,6 +44,58 @@ def usd(x):
 def funding_quiet(ts):
     s = ts % 86400
     return any(abs(s - h * 3600) <= config.FUNDING_QUIET_SEC for h in (0, 8, 16, 24))
+
+
+CSV_COLS = ["закрыта_UTC", "открыта_UTC", "длит_мин", "режим", "монета", "сторона", "авто", "PnL", "комиссии", "причина",
+            "вход", "выход", "объём", "скоринг", "сумма_баллов", "фаза", "ADX", "лента_x", "лента_принтов_с", "разъедание",
+            "разъедание_$", "спуфинг", "вход_разрешён_по", "откат_%", "быстрый_вход", "спред_%", "SL_%", "TP_%", "БЕ_x_SL",
+            "дельта", "объём_x", "альфа_%", "импульс_%", "фандинг_%", "24ч_%", "плита_x"]
+
+
+def trades_csv(trades):
+    """CSV для Excel (разделитель «;», десятичная запятая, UTF-8 с BOM). У сделок до обновления контекста сигнала нет."""
+    import io
+
+    def n(x, d=4):
+        if x is None or x == "":
+            return ""
+        v = round(float(x), d)
+        return str(int(v)) if d == 0 else str(v).replace(".", ",")
+
+    def t(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if ts else ""
+
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=";")
+    w.writerow(CSV_COLS)
+    for tr in trades:
+        c = tr.get("ctx") or {}
+        op = tr.get("opened")
+        w.writerow([
+            t(tr.get("ts")), t(op), n((tr["ts"] - op) / 60, 1) if op else "", tr.get("mode", ""), tr.get("symbol", ""),
+            tr.get("side", ""), int(bool(tr.get("auto"))), n(tr.get("pnl")), n(tr.get("fees")), tr.get("reason", ""),
+            n(tr.get("entry"), 8), n(tr.get("exit"), 8), n(tr.get("qty"), 6),
+            n(c.get("score"), 0), n(c.get("raw"), 0), c.get("phase", ""), n(c.get("adx"), 1), n(c.get("tps_x"), 1),
+            n(c.get("tps"), 1), int(bool(c["erosion"])) if "erosion" in c else "", n(c.get("erosion_usd"), 0),
+            int(bool(c["spoof"])) if "spoof" in c else "", c.get("gate_via", ""),
+            n(c["pullback"] * 100, 0) if "pullback" in c else "", int(bool(c["fast"])) if "fast" in c else "",
+            n(c.get("spread"), 3), n(c.get("sl_pct"), 2), n(c.get("tp_pct"), 2), n(c.get("be_x"), 1),
+            n(c["delta"] * 100, 0) if "delta" in c else "", n(c.get("ratio"), 1), n(c.get("alpha"), 2), n(c.get("move"), 2),
+            n(c["funding"] * 100, 4) if "funding" in c else "", n(c.get("ch24"), 1), n(c.get("wall"), 1)])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+def signal_ctx(r, p):
+    """Контекст сигнала для журнала сделок (сохраняется вместе с позицией)."""
+    e = r.get("erosion")
+    return {"score": r["score"], "raw": r["raw_score"], "phase": r["phase"], "adx": round(r["adx"], 1),
+            "tps_x": round(r["tps_x"], 2), "tps": round(r["tps"], 2), "erosion": bool(e),
+            "erosion_usd": round(e["usd"]) if e else 0, "spoof": bool(r.get("spoof")), "gate_via": r.get("gate_via", ""),
+            "pullback": r["pullback"], "fast": bool(r["fast"]), "spread": round(r["spread_pct"], 4),
+            "sl_pct": round(r["sl_pct"], 3), "tp_pct": round(r["tp_pct"], 3), "be_x": r["be_x"],
+            "delta": round(r["delta"], 3), "ratio": round(r["ratio"], 2), "alpha": round(r["alpha"], 3),
+            "move": round(r["move"], 3), "funding": r["funding"], "ch24": round(r["ch24"], 2),
+            "wall": round(r["wall_ratio"], 2), "market": bool(p.market)}
 
 
 def parse_closed(rows, side):
@@ -894,7 +947,7 @@ class Bot:
         self.positions[p.symbol] = {
             "symbol": p.symbol, "side": p.side, "entry": entry, "qty": p.cum_qty,
             "sl_pct": r["sl_pct"], "tp_pct": r["tp_pct"], "sl_price": r["sl_price"], "tp_price": r["tp_price"],
-            "be_done": False, "be_tries": 0, "be_x": r.get("be_x", config.BE_TRIGGER_X), "opened": time.time(), "auto": p.auto, "manual_close": False,
+            "be_done": False, "be_tries": 0, "be_x": r.get("be_x", config.BE_TRIGGER_X), "ctx": signal_ctx(r, p), "opened": time.time(), "auto": p.auto, "manual_close": False,
         }
         self.set_phase(p.symbol, "open")
         self.save_state()
@@ -991,6 +1044,7 @@ class Bot:
             a["stops"] += 1
         self.state["trades"].append({"ts": int(time.time()), "symbol": sym, "side": pos["side"], "pnl": pnl,
                                      "reason": reason, "mode": self.mode, "entry": pos["entry"], "exit": exit_p, "fees": fees,
+                                     "opened": int(pos["opened"]), "qty": pos["qty"], "ctx": pos.get("ctx"),
                                      "auto": pos.get("auto", False)})
         self.state["trades"] = self.state["trades"][-500:]
         self.save_state()
@@ -1093,7 +1147,7 @@ class Bot:
         "/live_on": "live_on", "включить live trading": "live_on",
         "/live_off": "live_off", "выключить live trading": "live_off",
         "/exited": "exited", "я вышел": "exited",
-        "/reset": "reset", "сброс": "reset", "/unlock": "unlock",
+        "/reset": "reset", "сброс": "reset", "/unlock": "unlock", "/export": "export", "экспорт": "export",
     }
 
     async def handle_update(self, u):
@@ -1375,6 +1429,19 @@ class Bot:
             except Exception as e:  # noqa: BLE001
                 lines.append(f"⚠️ {sym}: не удалось проверить ({str(e)[:60]})")
         return "\n".join(lines) if lines else "Нет отслеживаемых сделок — синхронизировать нечего."
+
+    async def cmd_export(self):
+        """Выгрузка журнала: CSV для Excel + полный state.json (без API-ключей)."""
+        tr = self.state["trades"]
+        if not tr:
+            return "Пока нет сделок для выгрузки."
+        with_ctx = sum(1 for t in tr if t.get("ctx"))
+        await self.tg.send_document(trades_csv(tr), f"trades_{utc_day()}.csv",
+                                    f"Сделок: {len(tr)} (с контекстом сигнала: {with_ctx}). Разделитель «;», десятичная запятая. "
+                                    f"Хранится последние 500 сделок.")
+        await self.tg.send_document(json.dumps(self.state, ensure_ascii=False, indent=1).encode("utf-8"),
+                                    "state.json", "Полное состояние бота (ключей API в нём нет)")
+        return None
 
     async def cmd_reset(self):
         a = self.acct()
