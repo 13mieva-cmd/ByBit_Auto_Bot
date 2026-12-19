@@ -94,7 +94,9 @@ WALL_PATH_PCT = 0.4
 MIN_AUTO_SCORE = _i("MIN_AUTO_SCORE", 75)
 
 # ---------- Уровень 3: вход и SL/TP ----------
-PULLBACK_RETRACE_PCT = 0.40
+PULLBACK_RETRACE_PCT = 0.40        # обычный вход: лимитка на откате 40% от амплитуды импульса
+FAST_PULLBACK_RETRACE_PCT = 0.15   # сверхсильные сетапы: откат всего 15% (ближе к пику, чтобы не упускать безоткатные движения)
+FAST_PULLBACK_SCORE = _i("FAST_PULLBACK_SCORE", 95)   # скоринг, с которого включается быстрый вход
 ATR_PERIOD = 14
 ATR_MULT = 3.0
 STRUCT_BUFFER_PCT = 0.25
@@ -124,6 +126,8 @@ LIQ_MULT = 5.0                 # ликвидность первых 5 уров�
 TPS_WINDOW = 3                 # сек: окно «сейчас»; база — 5 минут (BASE_WINDOW_SEC)
 TPS_AVG_FLOOR = 0.3            # пол для среднего TPS (защита от деления на ~0 на тихих монетах)
 TPS_X_MIN, TPS_X_FULL = 2.0, 7.0   # x2 -> 0 баллов, x7 и выше -> максимум
+TPS_X_EXPLOSION = 15.0         # взрывная лента: во флэте разрешает авто-вход без разъедания плотности...
+TPS_EXPLOSION_MIN_SCORE = 85   # ...если скоринг не ниже этого
 TPS_X_STRONG = 5.0             # «мощное ускорение» (x5+) — условие авто-входа во флэте
 TPS_MAX_PTS = 15
 
@@ -135,8 +139,8 @@ TP_RATIO_RANGE = 1.4           # во флэте TP = 1.4 * SL (в тренде 
 BE_TRIGGER_RANGE = 0.7         # во флэте безубыток при профите 0.7 * SL (в тренде BE_TRIGGER_X = 1.0)
 
 # ---------- Сопровождение и риск ----------
-BE_TRIGGER_X = 1.4            # безубыток при профите = 1.0 * SL%
-BE_OFFSET_PCT = 0.30
+BE_TRIGGER_X = 1.0            # безубыток при профите = 1.0 * SL%
+BE_OFFSET_PCT = 0.20
 DAILY_LOSS_LIMIT = _f("DAILY_LOSS_LIMIT_USDT", 15.0)
 MAX_CONSECUTIVE_STOPS = _i("MAX_CONSECUTIVE_STOPS", 3)
 AUTO_TRADE_DEFAULT = _b("AUTO_TRADE", False)

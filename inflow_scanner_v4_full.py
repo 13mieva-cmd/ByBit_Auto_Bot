@@ -632,11 +632,24 @@ class Bot:
             return "Авто-торговля выключена (/auto_off)"
         if not res["gate_ok"]:
             return (f"Фаза ФЛЭТ (ADX {res['adx']:.0f}): авто-вход только при разъедании плотности и ленте x{config.TPS_X_STRONG:g}+ "
-                    f"(сейчас: разъедание {'есть' if res['erosion'] else 'нет'}, лента x{res['tps_x']:.1f})")
+                    f"либо при ленте x{config.TPS_X_EXPLOSION:g}+ и скоринге ≥ {config.TPS_EXPLOSION_MIN_SCORE} "
+                    f"(сейчас: разъедание {'есть' if res['erosion'] else 'нет'}, лента x{res['tps_x']:.1f}, скоринг {res['score']}/100)")
         if res["score"] < res["min_score"]:
             return (f"Скоринг {res['score']}/100 ниже порога авто-входа {res['min_score']} "
                     f"(фаза {'ТРЕНД' if res['phase'] == 'TREND' else 'ФЛЭТ'})")
         return "решение за трейдером"
+
+    @staticmethod
+    def gate_text(r):
+        """Почему во флэте авто-вход разрешён (или какие условия нужны)."""
+        via = r.get("gate_via")
+        if via == "TPS_EXPLOSION":
+            return (f"вход разрешён за счёт аномального ускорения ленты (x{r['tps_x']:.1f}) "
+                    f"и высокого скоринга ({r['score']}/100)")
+        if via == "EROSION_TPS":
+            return f"вход разрешён: разъедание плотности + лента x{r['tps_x']:.1f}"
+        return (f"авто только при разъедании и ленте x{config.TPS_X_STRONG:g}+ "
+                f"либо при ленте x{config.TPS_X_EXPLOSION:g}+ и скоринге ≥ {config.TPS_EXPLOSION_MIN_SCORE}")
 
     @staticmethod
     def influence(r):
@@ -649,7 +662,10 @@ class Bot:
         else:
             out.append(f"• Фаза ФЛЭТ (ADX {r['adx']:.0f}): порог ужесточён до {r['min_score']}, TP урезан до {r['tp_ratio']:g}×SL "
                        f"(+{r['tp_pct']:.2f}% вместо +{r['sl_pct'] * config.TP_RATIO:.2f}%), безубыток раньше — с {r['be_x']:g}×SL; "
-                       f"авто только при разъедании и ленте x{config.TPS_X_STRONG:g}+")
+                       + Bot.gate_text(r))
+        if r.get("fast"):
+            out.append(f"• Скоринг {r['score']} ≥ {config.FAST_PULLBACK_SCORE}: быстрый вход, откат {r['pullback'] * 100:.0f}% вместо "
+                       f"{config.PULLBACK_RETRACE_PCT * 100:.0f}% (лимитка ближе к пику)")
         e = r.get("erosion")
         if e:
             out.append(f"• Стакан: WALL_EROSION ${usd(e['usd'])} на {fp(e['price'])} → +{r['parts']['erosion']} б.")
@@ -675,7 +691,8 @@ class Bot:
             book = "чистый стакан" if r["wall_ratio"] < 3 else f"стакан без блокирующих плит (x{r['wall_ratio']:.1f})"
             head = (f"🤖 <b>РЕШЕНИЕ БОТА: {act}</b>\n"
                     f"Причина: скоринг {r['score']}/100 ≥ порога {r['min_score']}, тренд подтверждён по EMA50/200, "
-                    f"{book}, перекос дельты {r['delta'] * 100:.0f}%.")
+                    f"{book}, перекос дельты {r['delta'] * 100:.0f}%."
+                    + (f"\nФлэт: {Bot.gate_text(r)}." if r["phase"] == "RANGE" else ""))
         return head + "\n" + self.influence(r)
 
     @staticmethod
@@ -747,7 +764,7 @@ class Bot:
             "",
             "<b>3️⃣ Торговый план</b>",
             f"• Пик импульса: <code>{fp(r['peak'])}</code>",
-            f"• 🎯 <b>Лимитка входа (откат {int(config.PULLBACK_RETRACE_PCT * 100)}%):</b> <code>{fp(r['limit'])}</code> "
+            f"• 🎯 <b>Лимитка входа ({'откат ' + format(r['pullback'] * 100, '.0f') + '% — быстрый пробой' if r['fast'] else 'откат ' + format(r['pullback'] * 100, '.0f') + '%'}):</b> <code>{fp(r['limit'])}</code> "
             f"(маржа ${config.MARGIN_USDT:g}, позиция ${notional:g}, плечо {config.LEVERAGE}x)",
             f"• ✅ <b>Take-Profit (+{r['tp_pct']:.2f}% = {r['tp_ratio']:g}×SL):</b> <code>{fp(r['tp_price'])}</code> (≈ +${profit:.2f} с комиссиями)",
             f"• 🛑 <b>Stop-Loss (-{r['sl_pct']:.2f}%):</b> <code>{fp(r['sl_price'])}</code> (≈ -${risk:.2f}; {self.sl_basis(r)})",

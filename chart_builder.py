@@ -60,7 +60,7 @@ def _render(candles, r) -> bytes:
     price_now = r.get("price_now") or cs[-1]["c"]
     trade = [  # (цена, цвет линии, текст плашки, цвет текста, стиль)
         (r["peak"], WHITE, f"Пик импульса  {fp(r['peak'])}", "#000000", ":"),
-        (r["limit"], BLUE, f"Лимитка входа (-{int(config.PULLBACK_RETRACE_PCT * 100)}%)  {fp(r['limit'])}", WHITE, "-"),
+        (r["limit"], BLUE, f"Лимитка входа (-{round(r.get('pullback', config.PULLBACK_RETRACE_PCT) * 100)}%)  {fp(r['limit'])}", WHITE, "-"),
         (r["tp_price"], GREEN, f"Take-Profit (+{r['tp_pct']:.2f}%)  {fp(r['tp_price'])}", "#000000", "-"),
         (r["sl_price"], RED, f"Stop-Loss (-{r['sl_pct']:.2f}%)  {fp(r['sl_price'])}", WHITE, "-"),
     ]

@@ -72,10 +72,12 @@ def adx(candles, n=None):
     return a
 
 
-def calc_levels(side, start, peak, atr, tp_ratio=None):
-    """Лимитка на откате 40%, SL = max(ATR*3, структура+0.25%) в коридоре 1.10-1.80%, TP = SL * tp_ratio
+def calc_levels(side, start, peak, atr, tp_ratio=None, score=None):
+    """Лимитка на откате 40% (15% при score >= FAST_PULLBACK_SCORE), SL = max(ATR*3, структура+0.25%) в коридоре 1.10-1.80%, TP = SL * tp_ratio
     (2.2 в тренде, 1.4 во флэте; по умолчанию config.TP_RATIO)."""
-    limit = peak - (peak - start) * config.PULLBACK_RETRACE_PCT
+    fast = score is not None and score >= config.FAST_PULLBACK_SCORE
+    pullback = config.FAST_PULLBACK_RETRACE_PCT if fast else config.PULLBACK_RETRACE_PCT
+    limit = peak - (peak - start) * pullback
     vol_sl = atr * config.ATR_MULT
     struct_sl = abs(limit - start) / limit * 100 + config.STRUCT_BUFFER_PCT
     sl = min(max(max(vol_sl, struct_sl), config.MIN_SL_PCT), config.MAX_SL_PCT)
@@ -85,7 +87,7 @@ def calc_levels(side, start, peak, atr, tp_ratio=None):
     else:
         sl_price, tp_price = limit * (1 + sl / 100), limit * (1 - tp / 100)
     return {"limit": limit, "sl_pct": sl, "tp_pct": tp, "sl_price": sl_price, "tp_price": tp_price,
-            "vol_sl": vol_sl, "struct_sl": struct_sl}
+            "vol_sl": vol_sl, "struct_sl": struct_sl, "pullback": pullback, "fast": fast}
 
 
 def _pts(val, lo, hi, mx, floor=0.4):
@@ -109,9 +111,9 @@ def analyze(sig, candles, book, tick=None):
     ch15 = (price / closes[-16] - 1) * 100
 
     if long_:
-        trend_ok = price > e50 and e50 > e50_prev and ch15 <= config.MAX_15M_MOVE
+        trend_ok = price > e50 > e200 and e50 > e50_prev and ch15 <= config.MAX_15M_MOVE
     else:
-        trend_ok = price < e50 and e50 < e50_prev and ch15 >= -config.MAX_15M_MOVE
+        trend_ok = price < e50 < e200 and e50 < e50_prev and ch15 >= -config.MAX_15M_MOVE
     if not trend_ok:
         return None, f"тренд не подтверждён (EMA50 {fp(e50)}, EMA200 {fp(e200)}, 15м {ch15:+.1f}%)"
 
@@ -171,10 +173,14 @@ def analyze(sig, candles, book, tick=None):
     min_score = config.MIN_AUTO_SCORE if trend_phase else config.RANGE_MIN_AUTO_SCORE
     tp_ratio = config.TP_RATIO if trend_phase else config.TP_RATIO_RANGE
     be_x = config.BE_TRIGGER_X if trend_phase else config.BE_TRIGGER_RANGE
-    gate_ok = trend_phase or (bool(erosion) and tps_x >= config.TPS_X_STRONG)  # во флэте авто — только с разъеданием и лентой x5+
+    # во флэте авто-вход: (разъедание плотности И лента x5+) ИЛИ (взрывная лента x15+ И скоринг >= 85)
+    via_erosion = bool(erosion) and tps_x >= config.TPS_X_STRONG
+    via_tape = tps_x >= config.TPS_X_EXPLOSION and score >= config.TPS_EXPLOSION_MIN_SCORE
+    gate_ok = trend_phase or via_erosion or via_tape
+    gate_via = "TREND" if trend_phase else "EROSION_TPS" if via_erosion else "TPS_EXPLOSION" if via_tape else ""
 
     atr = atr_pct(candles)
-    lv = calc_levels(side, sig["start"], sig["peak"], atr, tp_ratio)
+    lv = calc_levels(side, sig["start"], sig["peak"], atr, tp_ratio, score)
 
     res = dict(sig)
     res.update({
@@ -183,7 +189,7 @@ def analyze(sig, candles, book, tick=None):
         "reserve_level": lvl, "atr_pct": atr, "price_now": price,
         "h4_high": max(c["h"] for c in closed), "h4_low": min(c["l"] for c in closed),
         "btc2": sig.get("btc2", 0.0),
-        "raw_score": raw, "phase": phase, "adx": a14 or 0.0, "min_score": min_score, "gate_ok": gate_ok,
+        "raw_score": raw, "phase": phase, "adx": a14 or 0.0, "min_score": min_score, "gate_ok": gate_ok, "gate_via": gate_via,
         "be_x": be_x, "tp_ratio": tp_ratio, "spread_pct": spread_pct, "liq5": liq5,
         "erosion": erosion, "spoof": sig.get("spoof"), "tps": sig.get("tps", 0.0), "tps_x": tps_x,
     })
