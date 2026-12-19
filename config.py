@@ -135,8 +135,8 @@ TP_RATIO_RANGE = 1.4           # во флэте TP = 1.4 * SL (в тренде 
 BE_TRIGGER_RANGE = 0.7         # во флэте безубыток при профите 0.7 * SL (в тренде BE_TRIGGER_X = 1.0)
 
 # ---------- Сопровождение и риск ----------
-BE_TRIGGER_X = 1.0            # безубыток при профите = 1.0 * SL%
-BE_OFFSET_PCT = 0.20
+BE_TRIGGER_X = 1.4            # безубыток при профите = 1.0 * SL%
+BE_OFFSET_PCT = 0.30
 DAILY_LOSS_LIMIT = _f("DAILY_LOSS_LIMIT_USDT", 15.0)
 MAX_CONSECUTIVE_STOPS = _i("MAX_CONSECUTIVE_STOPS", 3)
 AUTO_TRADE_DEFAULT = _b("AUTO_TRADE", False)
