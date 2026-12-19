@@ -150,10 +150,37 @@ class BybitClient:
         return _fmt(q)
 
     # ---------- приватные ----------
-    async def equity(self):
+    @staticmethod
+    def _f(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):   # Bybit отдаёт "" вместо числа, если поле неприменимо
+            return 0.0
+
+    async def balance(self):
+        """Баланс USDT и счёта целиком. В режиме изолированной маржи Bybit отдаёт пустой totalAvailableBalance,
+        поэтому «доступно» считаем по монете USDT: кошелёк − маржа позиций − маржа ордеров."""
         res = await self.request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"}, True)
-        acc = res["list"][0]
-        return float(acc.get("totalEquity") or 0), float(acc.get("totalAvailableBalance") or 0)
+        lst = res.get("list") or []
+        if not lst:
+            raise BybitError(-3, "пустой ответ wallet-balance", "/v5/account/wallet-balance")
+        acc, f = lst[0], self._f
+        usdt = next((c for c in acc.get("coin", []) if c.get("coin") == "USDT"), {})
+        wallet = f(usdt.get("walletBalance"))
+        upnl = f(usdt.get("unrealisedPnl"))
+        im = f(usdt.get("totalPositionIM")) + f(usdt.get("totalOrderIM"))
+        avail = f(acc.get("totalAvailableBalance"))
+        calc = False
+        if avail <= 0:
+            avail = f(usdt.get("availableToWithdraw"))
+        if avail <= 0:
+            avail, calc = max(0.0, wallet - im), True
+        return {"equity_all": f(acc.get("totalEquity")), "wallet": wallet, "upnl": upnl, "avail": avail,
+                "margin_used": im, "calc": calc}
+
+    async def equity(self):
+        b = await self.balance()
+        return b["equity_all"], b["avail"]
 
     async def ensure_margin_mode(self):
         """Для Unified-аккаунта изолированная маржа включается на уровне аккаунта."""

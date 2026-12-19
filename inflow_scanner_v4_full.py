@@ -45,6 +45,38 @@ def funding_quiet(ts):
     return any(abs(s - h * 3600) <= config.FUNDING_QUIET_SEC for h in (0, 8, 16, 24))
 
 
+def parse_closed(rows, side):
+    """Итог закрытия по строкам closed-pnl: (чистый PnL, средняя цена выхода, комиссии, закрытый объём).
+    Bybit: если closedPnl не включает комиссии (сверка с (exit-entry)*qty), вычитаем openFee+closeFee сами."""
+    d = 1 if side == "LONG" else -1
+    f = lambda x: float(x) if x not in (None, "") else 0.0  # noqa: E731
+    raw = sum(f(r.get("closedPnl")) for r in rows)
+    size = sum(f(r.get("closedSize")) for r in rows)
+    fees = sum(f(r.get("openFee")) + f(r.get("closeFee")) for r in rows)
+    gross = sum((f(r.get("avgExitPrice")) - f(r.get("avgEntryPrice"))) * f(r.get("closedSize")) * d for r in rows)
+    pnl = raw
+    if fees > 0 and size > 0 and gross and abs(raw - gross) < abs(raw - (gross - fees)):
+        pnl = raw - fees       # closedPnl пришёл «грязным» — комиссии не учтены
+    exit_p = (sum(f(r.get("avgExitPrice")) * f(r.get("closedSize")) for r in rows) / size) if size else f(rows[0].get("avgExitPrice"))
+    return pnl, exit_p, fees, size
+
+
+def classify_close(pos, exit_p, pnl):
+    """Причина закрытия: ближайший к цене выхода уровень (TP / исходный SL / безубыток) в пределах 0.3% от входа."""
+    d = 1 if pos["side"] == "LONG" else -1
+    entry = pos["entry"]
+    if pos.get("manual_close"):
+        return "закрыта вручную"
+    if exit_p:
+        levels = [("Take-Profit", pos["tp_price"]),
+                  ("Stop-Loss", entry * (1 - d * pos["sl_pct"] / 100)),
+                  ("Stop-Loss (безубыток)", entry * (1 + d * config.BE_OFFSET_PCT / 100))]
+        name, dist = min(((n, abs(exit_p - p) / entry) for n, p in levels), key=lambda x: x[1])
+        if dist <= 0.003:
+            return name
+    return "закрыта в плюс" if pnl > 0 else "закрыта в минус"
+
+
 MSK = timezone(timedelta(hours=config.LOCAL_TZ_HOURS))
 UNSET = object()   # «не менять» для кнопок карточки (None означает «убрать кнопки»)
 
@@ -287,7 +319,7 @@ class Bot:
         topics = [f"publicTrade.{s}" for s in symbols] + [f"orderbook.{config.OB_DEPTH}.{s}" for s in symbols if s != "BTCUSDT"]
         url = config.ENDPOINTS[self.mode]["public_ws"]
         while True:
-            pinger = None
+            pinger, counted = None, False
             try:
                 async with websockets.connect(url, ping_interval=None, max_size=2 ** 23) as ws:
                     for i in range(0, len(topics), 10):
@@ -298,6 +330,7 @@ class Bot:
                         if s in self.books:
                             self.books[s].reset()  # стакан придёт новым snapshot
                     self.public_up += 1
+                    counted = True
                     pinger = asyncio.create_task(self._pinger(ws))
                     log.info("Public WS #%d подключён (%d тем)", idx, len(topics))
                     async for raw in ws:
@@ -309,7 +342,8 @@ class Bot:
             finally:
                 if pinger:
                     pinger.cancel()
-                self.public_up = max(0, self.public_up - 1)
+                if counted:
+                    self.public_up = max(0, self.public_up - 1)
             await asyncio.sleep(3)
 
     def on_public(self, raw):
@@ -909,19 +943,21 @@ class Bot:
             return
         self.save_state()
         await asyncio.sleep(1.5)
-        pnl, exit_p = None, None
-        for _ in range(4):
+        pnl, exit_p, fees, best = None, None, None, []
+        for _ in range(6):   # позиция может закрыться несколькими частями — ждём, пока набежит весь объём
             try:
-                rows = [r for r in await self.api.closed_pnl(sym, 5)
+                rows = [r for r in await self.api.closed_pnl(sym, 10)
                         if int(r.get("updatedTime", 0)) / 1000 >= pos["opened"] - 5]
             except Exception as e:  # noqa: BLE001
                 log.warning("closed_pnl %s: %s", sym, e)
                 rows = []
             if rows:
-                pnl = sum(float(r["closedPnl"]) for r in rows)
-                exit_p = float(rows[0].get("avgExitPrice") or 0)
-                break
+                best = rows
+                if "closedSize" not in rows[0] or sum(float(r.get("closedSize") or 0) for r in rows) >= pos["qty"] * 0.98:
+                    break
             await asyncio.sleep(1.5)
+        if best:
+            pnl, exit_p, fees, _ = parse_closed(best, pos["side"])
         estimated = pnl is None
         if estimated:
             fl = self.flows.get(sym)
@@ -929,31 +965,21 @@ class Bot:
             d = 1 if pos["side"] == "LONG" else -1
             pnl = (last - pos["entry"]) / pos["entry"] * d * pos["qty"] * pos["entry"]
             exit_p = last
-        tol = pos["entry"] * 0.0015
-        if pos.get("manual_close"):
-            reason = "закрыта вручную"
-        elif exit_p and abs(exit_p - pos["tp_price"]) <= tol:
-            reason = "Take-Profit"
-        elif pos["be_done"] and exit_p and abs(exit_p - pos["sl_price"]) <= tol:
-            reason = "Stop-Loss (безубыток)"
-        elif pnl < 0 or (exit_p and abs(exit_p - pos["sl_price"]) <= tol):
-            reason = "Stop-Loss"
-        else:
-            reason = "закрыта"
+        reason = classify_close(pos, exit_p, pnl)
         a = self.acct()
         a["pnl"] += pnl
         if pnl > 0:
             a["stops"] = 0
-        elif reason == "Stop-Loss" and pnl < 0:
+        elif reason in ("Stop-Loss", "закрыта в минус") and pnl < 0:
             a["stops"] += 1
         self.state["trades"].append({"ts": int(time.time()), "symbol": sym, "side": pos["side"], "pnl": pnl,
-                                     "reason": reason, "mode": self.mode, "entry": pos["entry"], "exit": exit_p,
+                                     "reason": reason, "mode": self.mode, "entry": pos["entry"], "exit": exit_p, "fees": fees,
                                      "auto": pos.get("auto", False)})
         self.state["trades"] = self.state["trades"][-500:]
         self.save_state()
         card = self.active.get(sym)
         self.release_symbol(sym, config.TRADE_COOLDOWN_SEC)   # отработанный импульс — пауза по монете
-        text = (f"СДЕЛКА ЗАКРЫТА ({reason}) | Итоговый PnL: {money(pnl)} USDT{' (оценка)' if estimated else ''} "
+        text = (f"СДЕЛКА ЗАКРЫТА ({reason}) | Итоговый PnL: {money(pnl)} USDT{' (оценка без комиссий)' if estimated else ''}{f' (комиссии −{fees:.2f})' if fees else ''} "
                 f"{'✅' if pnl > 0 else '❌'} | день: {money(a['pnl'])} USDT | стопов подряд: {a['stops']}")
         if card:
             await self.card_update(card, "🏁", text, done=True)
@@ -1171,12 +1197,15 @@ class Bot:
         a = self.acct()
         lines = ["📊 <b>Статус</b>",
                  f"Режим: <b>{self.mode_label()}</b>",
-                 f"Авто-торговля: <b>{'ВКЛ' if self.state['auto'] else 'ВЫКЛ'}</b> (скоринг ≥ {config.MIN_AUTO_SCORE}, маржа {config.MARGIN_USDT:g} USDT, плечо x{config.LEVERAGE})",
+                 f"Авто-торговля: <b>{'ВКЛ' if self.state['auto'] else 'ВЫКЛ'}</b> (скоринг ≥ {config.MIN_AUTO_SCORE} в тренде / ≥ {config.RANGE_MIN_AUTO_SCORE} во флэте, маржа {config.MARGIN_USDT:g} USDT, плечо x{config.LEVERAGE})",
                  f"Kill-Switch: <b>{'🚨 АКТИВЕН — ' + a['reason'] if a['kill'] else 'выкл'}</b>",
                  f"Дневной PnL: <b>{money(a['pnl'])} USDT</b> (лимит -{config.DAILY_LOSS_LIMIT:g}) | стопов подряд: {a['stops']}/{config.MAX_CONSECUTIVE_STOPS}"]
         try:
-            eq, av = await self.api.equity()
-            lines.append(f"Баланс: equity {eq:.2f} USDT, доступно {av:.2f}")
+            b = await self.api.balance()
+            lines.append(f"Баланс USDT: кошелёк <b>{b['wallet']:.2f}</b> | доступно <b>{b['avail']:.2f}</b> | "
+                         f"в марже {b['margin_used']:.2f} | нереализ. PnL {money(b['upnl'])}")
+            if b["equity_all"] - b["wallet"] - b["upnl"] > max(5.0, b["wallet"] * 0.05):
+                lines.append(f"Весь счёт со всеми активами ≈ {b['equity_all']:.2f} USD (на демо-счёте есть и другие монеты)")
         except Exception as e:  # noqa: BLE001
             lines.append(f"Баланс: недоступен ({str(e)[:60]})")
         lines.append(self.positions_text())
@@ -1219,7 +1248,8 @@ class Bot:
             f"Средняя сделка: {money(total/len(tr))} | Profit factor: {'∞' if pf == float('inf') else f'{pf:.2f}'}",
             f"Лучшая: {best['symbol']} {money(best['pnl'])} | худшая: {worst['symbol']} {money(worst['pnl'])}",
             "Причины закрытия: " + ", ".join(f"{k} — {v}" for k, v in by.items()),
-        ])
+        ] + ([f"Комиссии (уже учтены в PnL): -{sum(t['fees'] for t in tr if t.get('fees')):.2f} USDT"]
+             if any(t.get("fees") for t in tr) else []))
 
     async def cmd_trades(self):
         lines = ["🧾 <b>Мои сделки</b>", self.positions_text()]
